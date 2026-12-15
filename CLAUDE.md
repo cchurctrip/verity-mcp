@@ -54,3 +54,8 @@ Bundled plan ($5/mo) from day 1. `wrangler.toml [limits].cpu_ms = 50`. Owner-dec
 ## CI gates
 
 Required-to-pass checks: `ci` (lint, typecheck, test, wrangler dry-run, manifest schema), `code-review`.
+
+## AI code review backend: OpenAI only (owner, 2026-12-15) — BLOCKING
+
+AI code review (the "Codex Review" job and any automated PR reviewer) runs on OpenAI (`OPENAI_API_KEY`), never on Anthropic. Do not move a review backend to Anthropic or any other provider without the owner's explicit approval; if OpenAI is down, report it and leave the gate red.
+Full text: global `~/.claude/CLAUDE.md` "Codex Second Opinion" (cchurctrip/claude-config).
