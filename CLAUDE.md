@@ -54,3 +54,8 @@ Bundled plan ($5/mo) from day 1. `wrangler.toml [limits].cpu_ms = 50`. Owner-dec
 ## CI gates
 
 Required-to-pass checks: `ci` (lint, typecheck, test, wrangler dry-run, manifest schema), `code-review`.
+
+## Coding & CI model use: subscription first, OpenAI API if needed, never the Anthropic API (owner, 2026-12-15) — BLOCKING
+
+Coding and dev automation (owner, 2026-12-15): coding agents, CI jobs, AI code review and dev scripts never use the Anthropic API (no `ANTHROPIC_API_KEY` for these). Use our subscriptions first (Claude Code / Codex signed in with the owner's subscription); if a metered API is truly needed, use the OpenAI API (`OPENAI_API_KEY`). AI code review (the "Codex Review" job and any automated PR reviewer) runs on OpenAI. This does not cover product features: each product's model/provider is an owner decision and stays as set. Don't move a coding/CI model call to the Anthropic API without the owner's explicit approval; if OpenAI is down, report it and leave the gate red.
+Full text: global `~/.claude/CLAUDE.md` "Coding & CI model use" (cchurctrip/claude-config).
