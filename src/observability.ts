@@ -171,6 +171,7 @@ export function scrubAuthorization(
 ): ErrorEvent | null {
   if (event === null) return event;
   try {
+    dropRequestDetails(event as unknown as Record<string, unknown>);
     scrubInObject(event as unknown as Record<string, unknown>, new WeakSet());
   } catch (err) {
     // Log the scrubber crash so on-call doesn't silently lose Sentry signal.
@@ -215,6 +216,10 @@ export function scrubAuthorization(
 const REDACTED_HEADER_NAMES = new Set([
   'authorization',
   'x-verity-key',
+  // Lets the holder act as any customer upstream.
+  'x-worker-shared-secret',
+  'cookie',
+  'set-cookie',
   'refresh_token',
   'access_token',
   'code_verifier',
@@ -234,6 +239,32 @@ const REDACTED_HEADER_NAMES = new Set([
 // boundary so it does not over-match identifiers like `mvto_foo`.
 const VTO_TOKEN_VALUE_PATTERN = /\bvto_[A-Za-z0-9]+/g;
 
+// Refresh tokens, codes and PKCE values have no prefix to recognize them by.
+// So the places where they travel are removed as a whole: the body and the
+// query of a request. The Worker needs neither to explain a fault.
+function dropRequestDetails(event: Record<string, unknown>): void {
+  const request = event['request'];
+  if (typeof request !== 'object' || request === null) return;
+  const r = request as Record<string, unknown>;
+  delete r['data'];
+  delete r['query_string'];
+  delete r['cookies'];
+  if (typeof r['url'] === 'string') r['url'] = r['url'].replace(/[?#][\s\S]*$/, '');
+}
+
+// The same values inside a text: `refresh_token=abc`, `"code":"abc"`. `code`
+// and `state` are also ordinary words, so only long values count there.
+const NAMED_SECRET_PATTERNS: readonly RegExp[] = [
+  /\b((?:refresh_token|access_token|code_verifier|client_secret)(?:=|\\?"\s*:\s*\\?"))[^&\s"'\\]+/gi,
+  /\b((?:code|state)(?:=|\\?"\s*:\s*\\?"))[^&\s"'\\]{16,}/gi,
+];
+
+function scrubText(text: string): string {
+  let out = text.replace(VTO_TOKEN_VALUE_PATTERN, '[redacted]');
+  for (const pattern of NAMED_SECRET_PATTERNS) out = out.replace(pattern, '$1[redacted]');
+  return out;
+}
+
 function scrubInObject(obj: Record<string, unknown>, seen: WeakSet<object>): void {
   if (seen.has(obj)) return;
   seen.add(obj);
@@ -245,13 +276,13 @@ function scrubInObject(obj: Record<string, unknown>, seen: WeakSet<object>): voi
     const value = obj[key];
     if (typeof value === 'string') {
       // Strip any embedded vto_ token from free-form string fields.
-      const scrubbed = value.replace(VTO_TOKEN_VALUE_PATTERN, '[redacted]');
+      const scrubbed = scrubText(value);
       if (scrubbed !== value) obj[key] = scrubbed;
     } else if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) {
         const item = value[i];
         if (typeof item === 'string') {
-          const scrubbedItem = item.replace(VTO_TOKEN_VALUE_PATTERN, '[redacted]');
+          const scrubbedItem = scrubText(item);
           if (scrubbedItem !== item) value[i] = scrubbedItem;
         } else if (typeof item === 'object' && item !== null) {
           scrubInObject(item as Record<string, unknown>, seen);

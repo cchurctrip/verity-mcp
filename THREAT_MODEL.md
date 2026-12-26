@@ -4,7 +4,7 @@
 
 **Methodology:** STRIDE (Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege). One row per attack surface. Mitigations point to specific source files or operational controls.
 
-**Last-reviewed:** 2026-05-14
+**Last-reviewed:** 2026-05-14 (whole file); 2026-12-26 (OAuth section, with an independent code and security review)
 
 **Review cadence:** quarterly + on any of: bearer-auth code change (`src/auth.ts`, `src/upstream.ts`), upstream rewrite logic change (`rewriteUpgradeUrl`), Sentry scrubber change (`src/observability.ts`), CORS posture change, kill-switch parser change.
 
@@ -133,7 +133,7 @@
 | Threat | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | Authorization code leaks via Referer header from consent screen to attacker site. | Low | High | Consent screen at `verityskills.com` (Phase 2) sets `Referrer-Policy: strict-origin-when-cross-origin` (middleware-side); the redirect-to-client uses 302 with `Location` set to the client's pre-registered redirect URI; the redirect-target page does not see the consent-screen URL. |
-| Access token leaks via Sentry breadcrumb / log line. | Medium (without mitigation) | Critical | `src/observability.ts:scrubAuthorization` extended for VRT-166 to (a) scrub the `vto_*` value pattern from any string field via regex replace, and (b) redact body keys `code`, `refresh_token`, `access_token`, `code_verifier`, `client_secret` in addition to the pre-existing `authorization` + `x-verity-key` header redaction. WeakSet cycle-tracking unchanged. |
+| A token, code or PKCE value leaks via a Sentry event or log line. | Medium (without mitigation) | Critical | Sentry (`src/observability.ts:scrubAuthorization`): the body, query and cookies of the request are removed; `vto_*` values and values named `code`, `state`, `refresh_token`, `access_token`, `code_verifier` or `client_secret` are replaced inside texts; credential keys and the headers `cookie`, `set-cookie` and `x-worker-shared-secret` are redacted. Logs (`src/oauth-log.ts`): every field is a word from a fixed list, a number, a boolean or a cleaned callback. There is no free-text field. |
 | Refresh token leaks via authorize endpoint redirect on error. | Negligible | High | Refresh tokens are never issued at the authorize endpoint; they only come back from `POST /oauth/token` response body. Authorize endpoint redirects only carry `code` + `state`. |
 | Consent UI leaks user's email to client via the authorization code. | N/A | N/A | Authorization codes carry no user data; they are opaque random strings looked up server-side. User identity is bound at token validation, not in the code itself. |
 
