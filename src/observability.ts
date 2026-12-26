@@ -201,18 +201,9 @@ export function scrubAuthorization(
 // carry the raw token / PKCE-verifier into Sentry breadcrumbs if any
 // future handler ever passed the parsed body to captureException.
 //
-// The OAuth `code` parameter is NOT in this set. While `code` would carry
-// the raw authorization-code value in a Sentry breadcrumb, a global
-// redaction of every field named `code` would also blank unrelated fields
-// (HTTP status code, error code, country code, etc.) across non-OAuth
-// breadcrumbs. The narrower defenses cover the realistic leak vectors:
-// (a) the OAuth handler never passes the parsed body to Sentry directly,
-// (b) the value-pattern scrub below catches vto_* in any string field,
-// (c) authorization codes never reach the resource-server path (they are
-// only sent to /oauth/token and consumed once). Documented under arch
-// review RISK 7 polish: a future iteration can add a path-aware scrubber
-// that strips `code` only when the parent breadcrumb context is the
-// /oauth/token request body.
+// `code` and `state` are not in this set, because they are also ordinary
+// words (an error code, a state of something). scrubInObject redacts them
+// when the value is long and is not a plain word.
 const REDACTED_HEADER_NAMES = new Set([
   'authorization',
   'x-verity-key',
@@ -252,12 +243,23 @@ function dropRequestDetails(event: Record<string, unknown>): void {
   if (typeof r['url'] === 'string') r['url'] = r['url'].replace(/[?#][\s\S]*$/, '');
 }
 
-// The same values inside a text: `refresh_token=abc`, `"code":"abc"`. `code`
-// and `state` are also ordinary words, so only long values count there.
+// The same values inside a text: `refresh_token=abc`, `"code":"abc"`,
+// `code: 'abc'`, `code%3Dabc`. `code` and `state` are also ordinary words, so
+// only long values count there.
 const NAMED_SECRET_PATTERNS: readonly RegExp[] = [
-  /\b((?:refresh_token|access_token|code_verifier|client_secret)(?:=|\\?"\s*:\s*\\?"))[^&\s"'\\]+/gi,
-  /\b((?:code|state)(?:=|\\?"\s*:\s*\\?"))[^&\s"'\\]{16,}/gi,
+  /((?:\b|%3F|%26)(?:refresh_token|access_token|code_verifier|client_secret)(?:=|%3D|\\?["']?\s*:\s*\\?["']?))[^&\s"'\\]+/gi,
+  /((?:\b|%3F|%26)(?:code|state)(?:=|%3D|\\?["']?\s*:\s*\\?["']?))[^&\s"'\\]{16,}/gi,
 ];
+
+/** A long `code` or `state` that is no plain word such as `oauth_misconfigured`. */
+function isCodeOrState(key: string, value: unknown): boolean {
+  return (
+    /^(?:code|state)$/i.test(key) &&
+    typeof value === 'string' &&
+    value.length >= 16 &&
+    !/^(?:[a-z_]+|[A-Z_]+)$/.test(value)
+  );
+}
 
 function scrubText(text: string): string {
   let out = text.replace(VTO_TOKEN_VALUE_PATTERN, '[redacted]');
@@ -265,20 +267,33 @@ function scrubText(text: string): string {
   return out;
 }
 
+/** Headers may come as a list of pairs: `['cookie', '...']`. */
+function scrubPair(list: unknown[]): void {
+  const [name, value] = list;
+  if (list.length !== 2 || typeof name !== 'string') return;
+  if (REDACTED_HEADER_NAMES.has(name.toLowerCase()) || isCodeOrState(name, value)) {
+    list[1] = '[redacted]';
+  }
+}
+
 function scrubInObject(obj: Record<string, unknown>, seen: WeakSet<object>): void {
   if (seen.has(obj)) return;
   seen.add(obj);
+  if (Array.isArray(obj)) scrubPair(obj);
   for (const key of Object.keys(obj)) {
     if (REDACTED_HEADER_NAMES.has(key.toLowerCase())) {
       obj[key] = '[redacted]';
       continue;
     }
     const value = obj[key];
-    if (typeof value === 'string') {
+    if (isCodeOrState(key, value)) {
+      obj[key] = '[redacted]';
+    } else if (typeof value === 'string') {
       // Strip any embedded vto_ token from free-form string fields.
       const scrubbed = scrubText(value);
       if (scrubbed !== value) obj[key] = scrubbed;
     } else if (Array.isArray(value)) {
+      scrubPair(value);
       for (let i = 0; i < value.length; i++) {
         const item = value[i];
         if (typeof item === 'string') {

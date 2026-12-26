@@ -28,6 +28,8 @@ describe('cleanCallback', () => {
     ['http://127.0.0.1:3334/oauth/callback', 'http://127.0.0.1/oauth/callback'],
     ['http://[::1]:3334/oauth/callback', 'http://[::1]/oauth/callback'],
     ['https://a.example:8443/cb', 'https://a.example:8443/cb'],
+    // One of our own codes (base64url): short pieces, none of them suspicious.
+    ['https://a.example/cb/abcde-fghij_klmno-Pqrst_uvwxy-zabcd_efghi-jklm', 'https://a.example/cb/*'],
     ['https://chatgpt.com/connector/oauth/abc-DEF_1', 'https://chatgpt.com/connector/oauth/*'],
     ['https://user:pass@a.example/cb?code=1#frag', 'https://a.example/cb'],
     ['https://a.example/u/jane@mail.example/cb', 'https://a.example/*'],
@@ -56,6 +58,10 @@ describe('cleanCallback', () => {
       b62.map((t) => `vto_${t}`),
       b62.map((t) => t.toLowerCase()),
       fc.uuid(),
+      // The form of our own sign-in codes: 32 bytes as base64url, 43 characters.
+      fc.uint8Array({ minLength: 32, maxLength: 32 }).map((b) =>
+        btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+      ),
       // `?` and `#` in an address end the path of a URL unless encoded.
       fc.emailAddress().filter((a) => !/[?#]/.test(a)),
     );
@@ -147,9 +153,9 @@ describe('Sentry events', () => {
     const event = {
       request: {
         url: `https://mcp.verityskills.com/authorize?state=${CODE}&x=1`,
-        query_string: `state=${CODE}`,
+        // These three are written so that the text patterns alone would miss them.
+        query_string: `state ${CODE}`,
         cookies: { a: CODE },
-        // Written so that the text patterns alone would miss it.
         data: `grant_type refresh_token ${REFRESH}`,
         headers: {
           authorization: `Bearer ${REFRESH}`,
@@ -160,7 +166,11 @@ describe('Sentry events', () => {
       },
       message: `bad body grant_type=refresh_token&refresh_token=${REFRESH}&code=${CODE}`,
       extra: { body: JSON.stringify({ code: CODE, code_verifier: CODE, refresh_token: REFRESH }) },
-      breadcrumbs: [{ message: `GET /cb?code=${CODE}&state=${CODE}` }],
+      breadcrumbs: [
+        { message: `GET /cb?code=${CODE}&state=${CODE}` },
+        { message: `refresh_token: ${REFRESH}, code: '${CODE}', next=%2Fcb%3Fcode%3D${CODE}` },
+        { data: { code: CODE, state: CODE, headers: [['Cookie', `sid ${CODE}`], ['x', 'y']] } },
+      ],
     };
     const out = JSON.stringify(scrubAuthorization(event as unknown as ErrorEvent));
     expect(out).not.toContain(REFRESH);
@@ -169,7 +179,10 @@ describe('Sentry events', () => {
   });
 
   it('keep ordinary words readable', () => {
-    const event = { message: 'exit code=500 state=open' };
+    const event = {
+      message: 'exit code=500 state=open code: 42',
+      extra: { code: 'oauth_misconfigured', state: 'open', list: [['accept', 'text/html'], ['a', 'b', 'c']] },
+    };
     expect(scrubAuthorization(event as unknown as ErrorEvent)).toEqual(event);
   });
 });

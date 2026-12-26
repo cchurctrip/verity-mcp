@@ -19,6 +19,8 @@ const SECRETS = {
   email: 'jane@mail.example',
   name: 'Claude for Jane Doe',
 };
+/** The S256 challenge of SECRETS.verifier. */
+const CHALLENGE = 'gle_rewGKOvMsBcJU-TQoohvPlVq3XYOgyrE6HOk7Ys';
 const LATER = new Date(Date.now() + 600_000).toISOString();
 const PAST = new Date(0).toISOString();
 
@@ -115,6 +117,23 @@ it.each<[string, Record<string, string>, Record<string, unknown> | null]>([
   expect(oauthLines()).toMatchObject([{ result: 'refused', reason, status: 400 }]);
 });
 
+it.each<[string, Record<string, string>, (method: string) => Response | null]>([
+  ['code_race_lost', CODE, (m) => (m === 'PATCH' ? new Response('[]') : null)],
+  ['refresh_race_lost', REFRESH, (m) => (m === 'PATCH' ? new Response('[]') : null)],
+  ['connection_revoked', CODE, (m) => (m === 'POST' ? new Response('{"code":"VR962"}', { status: 400 }) : null)],
+  ['connection_revoked', REFRESH, (m) => (m === 'POST' ? new Response('{"code":"VR962"}', { status: 400 }) : null)],
+])('a refusal by the database is named: %s %j', async (reason, fields, refusal) => {
+  answer = (m) => refusal(m) ?? new Response(JSON.stringify([{ ...ROW, code_challenge: CHALLENGE }]));
+  expect((await token(fields)).status).toBe(400);
+  expect(oauthLines()).toMatchObject([{ result: 'refused', reason }]);
+});
+
+it('a code that is sent too often is named', async () => {
+  for (let i = 0; i < 10; i++) await token(CODE);
+  expect((await token(CODE)).status).toBe(429);
+  expect(oauthLines().at(-1)).toMatchObject({ result: 'refused', reason: 'code_rate_limited', status: 429 });
+});
+
 it('a body that cannot be read, the off switch and a missing setting are named too', async () => {
   await token(CODE, 'text/plain');
   delete env.SUPABASE_URL;
@@ -130,7 +149,7 @@ it('a body that cannot be read, the off switch and a missing setting are named t
 });
 
 it.each([['code', CODE], ['refresh', REFRESH]])('%s: no text of the database in a reply or a line', async (_n, fields) => {
-  const row = { ...ROW, code_challenge: 'gle_rewGKOvMsBcJU-TQoohvPlVq3XYOgyrE6HOk7Ys' };
+  const row = { ...ROW, code_challenge: CHALLENGE };
   const broken = (): Response => new Response(JSON.stringify({ message: DB_TEXT }), { status: 500 });
   const down = (): Response => { throw new Error(DB_TEXT); };
   // The read fails; the read works and the next write fails.
