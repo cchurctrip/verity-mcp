@@ -134,6 +134,7 @@
 |---|---|---|---|
 | Authorization code leaks via Referer header from consent screen to attacker site. | Low | High | Consent screen at `verityskills.com` (Phase 2) sets `Referrer-Policy: strict-origin-when-cross-origin` (middleware-side); the redirect-to-client uses 302 with `Location` set to the client's pre-registered redirect URI; the redirect-target page does not see the consent-screen URL. |
 | A token, code or PKCE value leaks via a Sentry event or log line. | Medium (without mitigation) | Critical | Sentry (`src/observability.ts:scrubAuthorization`): the body, query and cookies of the request are removed; `vto_*` values and values named `code`, `state`, `refresh_token`, `access_token`, `code_verifier` or `client_secret` are replaced inside texts; credential keys and the headers `cookie`, `set-cookie` and `x-worker-shared-secret` are redacted. Logs (`src/oauth-log.ts`): every field is a word from a fixed list, a number, a boolean or a cleaned callback. There is no free-text field. |
+| Personal data or database text leaks via the sign-in log. | Low | Medium | The raw client name and `error_description` are never logged. Callbacks are reduced to scheme, host and path, at most 200 characters; parts that look like an id or token become `*`, and an `@` masks the whole path. A plain name in a path (`/jane/cb`) is not recognized. Replies of the token endpoint carry no database text. |
 | Refresh token leaks via authorize endpoint redirect on error. | Negligible | High | Refresh tokens are never issued at the authorize endpoint; they only come back from `POST /oauth/token` response body. Authorize endpoint redirects only carry `code` + `state`. |
 | Consent UI leaks user's email to client via the authorization code. | N/A | N/A | Authorization codes carry no user data; they are opaque random strings looked up server-side. User identity is bound at token validation, not in the code itself. |
 
@@ -145,6 +146,7 @@
 | Attacker hammers `/oauth/token` with junk codes to exhaust DB. | Medium | Medium | Hash-lookup on `mcp_oauth_codes.code_hash` is O(1) with B-tree index. Expired codes cleaned via cron (deferred Phase 1+ follow-up; TTL is 10 minutes per spec). Cloudflare WAF rule per-IP is a follow-up hardening. |
 | Refresh-token grant abuse: attacker holding 1 leaked token rotates infinitely. | Low | Low | Each rotation hard-deletes the redeemed refresh row, so the same attacker presenting the same old token after the first redeem hits the `unknown_token` branch. Family revocation on replay if the attacker races the legitimate client. |
 | Discovery endpoints (`.well-known/oauth-*`) hammered for fingerprinting. | Low | Negligible | Static JSON responses, cacheable; Cloudflare CDN absorbs. |
+| Attacker floods registration or sign-in start, which need no secret, to bury log lines. | Medium | Low | 60 lines a minute per event and isolate, 300 for token requests, with a count of the lines left out (`src/oauth-log.ts`). Each event has its own budget. A second use of a token is always logged. |
 
 ### E. Elevation of privilege (OAuth)
 

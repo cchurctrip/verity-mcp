@@ -34,6 +34,7 @@
 // the upstream skill routes. NEVER `x-verity-key: vto_*`.
 
 import { randomTokenSuffix, sha256Hex, verifyPkceS256 } from './oauth-crypto';
+import type { OauthReason } from './oauth-log';
 import {
   CANONICAL_RESOURCE_URI,
   isCanonicalEquivalentResource,
@@ -53,11 +54,14 @@ import {
   insertRefreshToken,
   markCodeUsedIfUnused,
   revokeInstallationFamily,
+  type RevokeOutcome,
 } from './oauth-store';
 
 export interface OauthTokenEnv extends SupabaseEnv {
   MCP_OAUTH_KILL_SWITCH?: string;
 }
+
+type Db = NonNullable<ReturnType<typeof buildSupabaseClient>>;
 
 export const ACCESS_TOKEN_TTL_SECONDS = 3600;
 const REFRESH_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30;
@@ -67,6 +71,10 @@ export interface OauthTokenResponse {
   body: Record<string, unknown>;
   status: number;
   headers?: Record<string, string>;
+  /** Why, from a fixed list. For the log line; never sent to the client. */
+  reason: OauthReason;
+  /** The parsed request, for the log line. Holds secrets: log only cleaned parts. */
+  params?: Record<string, string>;
 }
 
 /**
@@ -87,6 +95,7 @@ export async function handleOauthToken(
       },
       status: 503,
       headers: { 'Retry-After': '60' },
+      reason: 'killed',
     };
   }
 
@@ -96,6 +105,7 @@ export async function handleOauthToken(
       body: OAUTH_MISCONFIGURED_BODY as unknown as Record<string, unknown>,
       status: 503,
       headers: { 'Retry-After': '60' },
+      reason: 'misconfigured',
     };
   }
 
@@ -107,9 +117,17 @@ export async function handleOauthToken(
       'invalid_request',
       err instanceof Error ? err.message : 'malformed body',
       400,
+      'body_malformed',
     );
   }
 
+  return { ...(await handleParsedRequest(params, db)), params };
+}
+
+async function handleParsedRequest(
+  params: Record<string, string>,
+  db: Db,
+): Promise<OauthTokenResponse> {
   const clientSecret = params['client_secret'];
   if (typeof clientSecret === 'string' && clientSecret.length > 0) {
     // Arch review Q4: we are a public-client server (PKCE). Reject any
@@ -119,6 +137,7 @@ export async function handleOauthToken(
       'invalid_client',
       'This token endpoint serves public clients with PKCE. Do not send client_secret.',
       400,
+      'client_secret_sent',
     );
   }
 
@@ -133,6 +152,7 @@ export async function handleOauthToken(
     'unsupported_grant_type',
     `Supported grants: authorization_code, refresh_token. Received: ${grantType ?? '(missing)'}`,
     400,
+    'grant_unsupported',
   );
 }
 
@@ -189,7 +209,7 @@ async function parseTokenRequestBody(req: Request): Promise<Record<string, strin
  */
 async function handleAuthorizationCodeGrant(
   params: Record<string, string>,
-  db: NonNullable<ReturnType<typeof buildSupabaseClient>>,
+  db: Db,
 ): Promise<OauthTokenResponse> {
   const code = params['code'];
   const codeVerifier = params['code_verifier'];
@@ -198,19 +218,19 @@ async function handleAuthorizationCodeGrant(
   const clientId = params['client_id'];
 
   if (typeof code !== 'string' || code.length === 0) {
-    return errorResponse('invalid_request', 'code is required', 400);
+    return errorResponse('invalid_request', 'code is required', 400, 'code_missing');
   }
   if (typeof codeVerifier !== 'string' || codeVerifier.length === 0) {
-    return errorResponse('invalid_request', 'code_verifier is required (PKCE)', 400);
+    return errorResponse('invalid_request', 'code_verifier is required (PKCE)', 400, 'verifier_missing');
   }
   if (typeof redirectUri !== 'string' || redirectUri.length === 0) {
-    return errorResponse('invalid_request', 'redirect_uri is required', 400);
+    return errorResponse('invalid_request', 'redirect_uri is required', 400, 'redirect_missing');
   }
   if (typeof resource !== 'string' || resource.length === 0) {
-    return errorResponse('invalid_request', 'resource is required (RFC 8707)', 400);
+    return errorResponse('invalid_request', 'resource is required (RFC 8707)', 400, 'resource_missing');
   }
   if (typeof clientId !== 'string' || clientId.length === 0) {
-    return errorResponse('invalid_request', 'client_id is required', 400);
+    return errorResponse('invalid_request', 'client_id is required', 400, 'client_missing');
   }
 
   // Per-code rate limit BEFORE DB work so a flood of requests on one code
@@ -218,7 +238,7 @@ async function handleAuthorizationCodeGrant(
   // never holds plaintext code values.
   const codeHash = await sha256Hex(code);
   if (noteRequestForCode(codeHash)) {
-    return errorResponse('rate_limited', 'Too many requests for this code.', 429, {
+    return errorResponse('rate_limited', 'Too many requests for this code.', 429, 'code_rate_limited', {
       'Retry-After': '60',
     });
   }
@@ -237,22 +257,14 @@ async function handleAuthorizationCodeGrant(
       'invalid_target',
       `resource must be the canonical URI ${CANONICAL_RESOURCE_URI}`,
       400,
+      'resource_wrong',
     );
   }
 
   const codeResult = await findCodeByHash(db, codeHash);
-  if (codeResult.kind === 'network_error') {
-    return errorResponse('server_error', `db unreachable: ${codeResult.cause}`, 503);
-  }
-  if (codeResult.kind === 'http_error') {
-    return errorResponse(
-      'server_error',
-      `db error ${codeResult.status}: ${codeResult.body.slice(0, 100)}`,
-      500,
-    );
-  }
+  if (codeResult.kind !== 'ok') return storageFault(codeResult);
   if (codeResult.rows.length === 0) {
-    return errorResponse('invalid_grant', 'authorization code not recognized', 400);
+    return errorResponse('invalid_grant', 'authorization code not recognized', 400, 'code_unknown');
   }
 
   const row = codeResult.rows[0]!;
@@ -264,21 +276,17 @@ async function handleAuthorizationCodeGrant(
   // is logged before the response goes out. Adds a single DB round-trip
   // to the unhappy path; correctness wins over latency on a replay.
   if (row.used_at !== null) {
-    await logRevokeOutcome(
-      'authorization_code_replay',
-      row.installation_id,
-      await revokeInstallationFamily(db, row.installation_id, new Date().toISOString()),
-    );
-    return errorResponse('invalid_grant', 'authorization code already used', 400);
+    await endConnection(db, 'authorization_code_replay', row);
+    return errorResponse('invalid_grant', 'authorization code already used', 400, 'code_reused');
   }
   if (new Date(row.expires_at).getTime() <= Date.now()) {
-    return errorResponse('invalid_grant', 'authorization code expired', 400);
+    return errorResponse('invalid_grant', 'authorization code expired', 400, 'code_expired');
   }
   if (row.client_id !== clientId) {
-    return errorResponse('invalid_grant', 'client_id does not match code', 400);
+    return errorResponse('invalid_grant', 'client_id does not match code', 400, 'client_mismatch');
   }
   if (row.redirect_uri !== redirectUri) {
-    return errorResponse('invalid_grant', 'redirect_uri does not match code', 400);
+    return errorResponse('invalid_grant', 'redirect_uri does not match code', 400, 'redirect_mismatch');
   }
   // RFC 8707 binding: the request resource MUST equal the stored
   // resource_uri. We enforce this through canonical-form equivalence (both
@@ -295,6 +303,7 @@ async function handleAuthorizationCodeGrant(
       'invalid_target',
       'stored resource_uri is not canonical',
       400,
+      'stored_audience_wrong',
     );
   }
   if (row.code_challenge_method !== 'S256') {
@@ -304,6 +313,7 @@ async function handleAuthorizationCodeGrant(
       'invalid_grant',
       'unsupported code_challenge_method on stored code',
       400,
+      'code_method_unsupported',
     );
   }
 
@@ -311,7 +321,7 @@ async function handleAuthorizationCodeGrant(
   // Constant-time string compare inside verifyPkceS256.
   const pkceOk = await verifyPkceS256(codeVerifier, row.code_challenge);
   if (!pkceOk) {
-    return errorResponse('invalid_grant', 'PKCE verification failed', 400);
+    return errorResponse('invalid_grant', 'PKCE verification failed', 400, 'pkce_mismatch');
   }
 
   // Compare-and-set: stamp used_at IFF it is still null. PostgREST translates
@@ -323,17 +333,11 @@ async function handleAuthorizationCodeGrant(
   // pair for the same code (Bugbot HIGH on PR #17).
   const nowIso = new Date().toISOString();
   const usedMark = await markCodeUsedIfUnused(db, codeHash, nowIso);
-  if (usedMark.kind !== 'ok') {
-    return errorResponse(
-      'server_error',
-      `code mark-used failed: ${describe(usedMark)}`,
-      500,
-    );
-  }
+  if (usedMark.kind !== 'ok') return storageFault(usedMark, 500);
   if (usedMark.rows.length === 0) {
     // The race loser. The winning request will mint tokens; this request
     // must not. Treat as invalid_grant from the caller's perspective.
-    return errorResponse('invalid_grant', 'authorization code already used', 400);
+    return errorResponse('invalid_grant', 'authorization code already used', 400, 'code_race_lost');
   }
 
   // Normalize the audience binding to the canonical constant before minting.
@@ -366,17 +370,17 @@ async function handleAuthorizationCodeGrant(
  */
 async function handleRefreshTokenGrant(
   params: Record<string, string>,
-  db: NonNullable<ReturnType<typeof buildSupabaseClient>>,
+  db: Db,
 ): Promise<OauthTokenResponse> {
   const refreshToken = params['refresh_token'];
   const resource = params['resource'];
   const clientId = params['client_id'];
 
   if (typeof refreshToken !== 'string' || refreshToken.length === 0) {
-    return errorResponse('invalid_request', 'refresh_token is required', 400);
+    return errorResponse('invalid_request', 'refresh_token is required', 400, 'refresh_missing');
   }
   if (typeof resource !== 'string' || resource.length === 0) {
-    return errorResponse('invalid_request', 'resource is required (RFC 8707)', 400);
+    return errorResponse('invalid_request', 'resource is required (RFC 8707)', 400, 'resource_missing');
   }
   // Loose canonical-equivalence (see authorization_code grant above for the
   // full rationale). Refresh-token grants need the same allowance because
@@ -388,30 +392,22 @@ async function handleRefreshTokenGrant(
       'invalid_target',
       `resource must be the canonical URI ${CANONICAL_RESOURCE_URI}`,
       400,
+      'resource_wrong',
     );
   }
   if (typeof clientId !== 'string' || clientId.length === 0) {
-    return errorResponse('invalid_request', 'client_id is required', 400);
+    return errorResponse('invalid_request', 'client_id is required', 400, 'client_missing');
   }
 
   const refreshHash = await sha256Hex(refreshToken);
   const lookup = await findRefreshTokenByHash(db, refreshHash);
-  if (lookup.kind === 'network_error') {
-    return errorResponse('server_error', `db unreachable: ${lookup.cause}`, 503);
-  }
-  if (lookup.kind === 'http_error') {
-    return errorResponse(
-      'server_error',
-      `db error ${lookup.status}: ${lookup.body.slice(0, 100)}`,
-      500,
-    );
-  }
+  if (lookup.kind !== 'ok') return storageFault(lookup);
   if (lookup.rows.length === 0) {
     // Could be a replay against a previously-redeemed refresh token. We do
     // not know the family without the row, so we cannot revoke; we surface
     // invalid_grant. The defense-in-depth revocation on replay happens
     // below when the row IS found but already marked revoked.
-    return errorResponse('invalid_grant', 'refresh token not recognized', 400);
+    return errorResponse('invalid_grant', 'refresh token not recognized', 400, 'refresh_unknown');
   }
 
   const row = lookup.rows[0]!;
@@ -424,18 +420,14 @@ async function handleRefreshTokenGrant(
     // path for refresh-token reuse-detection; the iter-4 hard-delete
     // rotation would have made this path unreachable (row would not exist),
     // so the iter-5 soft-delete claim is the structural fix.
-    await logRevokeOutcome(
-      'refresh_token_replay',
-      row.installation_id,
-      await revokeInstallationFamily(db, row.installation_id, new Date().toISOString()),
-    );
-    return errorResponse('invalid_grant', 'refresh token revoked', 400);
+    await endConnection(db, 'refresh_token_replay', row);
+    return errorResponse('invalid_grant', 'refresh token revoked', 400, 'refresh_reused');
   }
   if (new Date(row.expires_at).getTime() <= Date.now()) {
-    return errorResponse('invalid_grant', 'refresh token expired', 400);
+    return errorResponse('invalid_grant', 'refresh token expired', 400, 'refresh_expired');
   }
   if (row.client_id !== clientId) {
-    return errorResponse('invalid_grant', 'client_id does not match refresh token', 400);
+    return errorResponse('invalid_grant', 'client_id does not match refresh token', 400, 'client_mismatch');
   }
   // Canonical-form check (parallel to the authorization_code path) instead
   // of strict equality, so a stored aud_uri that differs only on case /
@@ -443,7 +435,7 @@ async function handleRefreshTokenGrant(
   // reject the refresh. The request resource was already canonical-checked
   // above; if both pass, they are functionally equivalent.
   if (!isCanonicalResourceUri(row.aud_uri)) {
-    return errorResponse('invalid_target', 'stored refresh aud_uri is not canonical', 400);
+    return errorResponse('invalid_target', 'stored refresh aud_uri is not canonical', 400, 'stored_audience_wrong');
   }
 
   // Atomic claim-via-revoke: the UPDATE filters on revoked_at=is.null at
@@ -475,13 +467,11 @@ async function handleRefreshTokenGrant(
     refreshHash,
     new Date().toISOString(),
   );
-  if (claim.kind !== 'ok') {
-    return errorResponse('server_error', `refresh claim failed: ${describe(claim)}`, 500);
-  }
+  if (claim.kind !== 'ok') return storageFault(claim, 500);
   if (claim.rows.length === 0) {
     // Race loser, OR the row was revoked between our SELECT and our
     // claim UPDATE. Either way, the legitimate path mints once; we abort.
-    return errorResponse('invalid_grant', 'refresh token already consumed or revoked', 400);
+    return errorResponse('invalid_grant', 'refresh token already consumed or revoked', 400, 'refresh_race_lost');
   }
 
   // Normalize the audience binding to the canonical constant (iter-5):
@@ -503,7 +493,7 @@ async function handleRefreshTokenGrant(
  * Used by both the authorization_code and refresh_token grants.
  */
 async function mintTokenPair(
-  db: NonNullable<ReturnType<typeof buildSupabaseClient>>,
+  db: Db,
   args: {
     clientId: string;
     userId: string;
@@ -531,7 +521,7 @@ async function mintTokenPair(
   });
   if (accessIns.kind !== 'ok') {
     if (isFencedInstallation(accessIns)) return fencedGrant();
-    return errorResponse('server_error', `access insert failed: ${describe(accessIns)}`, 500);
+    return storageFault(accessIns, 500);
   }
 
   const refreshIns = await insertRefreshToken(db, {
@@ -546,7 +536,7 @@ async function mintTokenPair(
   if (refreshIns.kind !== 'ok') {
     // The access row may already exist; it is never returned, and the admin revoke's second pass removes it.
     if (isFencedInstallation(refreshIns)) return fencedGrant();
-    return errorResponse('server_error', `refresh insert failed: ${describe(refreshIns)}`, 500);
+    return storageFault(refreshIns, 500);
   }
 
   return {
@@ -558,18 +548,35 @@ async function mintTokenPair(
       scope: args.scope,
     },
     status: 200,
+    reason: 'ok',
   };
+}
+
+/** A database fault. The reply and the log carry no text from the database. */
+function storageFault(
+  result: { kind: 'http_error'; status: number } | { kind: 'network_error' },
+  status?: number,
+): OauthTokenResponse {
+  const unreachable = result.kind === 'network_error';
+  return errorResponse(
+    'server_error',
+    'Sign-in storage is not available right now. Try again.',
+    status ?? (unreachable ? 503 : 500),
+    unreachable ? 'db_unreachable' : 'db_error',
+  );
 }
 
 function errorResponse(
   code: string,
   description: string,
   status: number,
+  reason: OauthReason,
   extraHeaders?: Record<string, string>,
 ): OauthTokenResponse {
   return {
     body: { error: code, error_description: description },
     status,
+    reason,
     ...(extraHeaders !== undefined ? { headers: extraHeaders } : {}),
   };
 }
@@ -592,38 +599,32 @@ export function isFencedInstallation(result: { kind: string; status?: unknown; b
 }
 
 function fencedGrant(): OauthTokenResponse {
-  return errorResponse('invalid_grant', 'this connection was revoked; connect again to continue', 400);
-}
-
-function describe(result: { kind: string } & Record<string, unknown>): string {
-  if (result.kind === 'http_error') {
-    return `${result['status']} ${String(result['body']).slice(0, 100)}`;
-  }
-  if (result.kind === 'network_error') {
-    return String(result['cause']);
-  }
-  return result.kind;
+  return errorResponse('invalid_grant', 'this connection was revoked; connect again to continue', 400, 'connection_revoked');
 }
 
 /**
- * Emit a structured log line when a family revoke completes. Surfaces
- * partial failures (one of the two table writes returned an error) so
- * on-call sees the cascade did not fully fire on an active replay attack.
- * No-op on clean revokes; the per-table counts go to the next observability
- * iteration if needed. iter-5 silent-failure-review fix.
+ * Ends a connection and reports a step that failed, so on-call sees that a
+ * reuse was not fully answered. No database text in the line.
  */
-async function logRevokeOutcome(
+async function endConnection(
+  db: Db,
   cause: 'authorization_code_replay' | 'refresh_token_replay',
-  installationId: string,
-  outcome: { accessTokensDeleted: number; refreshTokensRevoked: number; lastError?: string },
+  row: { installation_id: string },
 ): Promise<void> {
-  if (outcome.lastError !== undefined) {
-    console.error('[oauth-token] family revoke partial failure', {
-      cause,
-      installation_id: installationId,
-      access_tokens_deleted: outcome.accessTokensDeleted,
-      refresh_tokens_revoked: outcome.refreshTokensRevoked,
-      last_error: outcome.lastError,
-    });
+  const outcome: RevokeOutcome = await revokeInstallationFamily(
+    db,
+    row.installation_id,
+    new Date().toISOString(),
+  );
+  if (outcome.access !== 'ok' || outcome.refresh !== 'ok') {
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'oauth_connection_end_incomplete',
+        cause,
+        installation_id: row.installation_id,
+        ...outcome,
+      }),
+    );
   }
 }
