@@ -197,3 +197,20 @@ describe('Tool inputSchema invariants (Brand Rule #2 + marketplace contract)', (
     }
   });
 });
+
+describe('verity-scan declares the two fields that qualify its clean list', () => {
+  const tool: Tool | undefined = TOOLS.find((t) => t.name === 'verity-scan');
+  const schema = tool?.outputSchema as { properties: Record<string, unknown>; required: string[]; additionalProperties?: unknown };
+
+  it('insufficient_data is a list of strings, truncated a boolean', () => {
+    expect(schema.properties['insufficient_data']).toEqual({ type: 'array', items: { type: 'string' } });
+    expect(schema.properties['truncated']).toEqual({ type: 'boolean' });
+  });
+
+  it('neither is required, and unknown fields stay allowed, so an older answer stays valid', () => {
+    expect(schema.required).toContain('clean');
+    expect(schema.required).not.toContain('insufficient_data');
+    expect(schema.required).not.toContain('truncated');
+    expect(schema.additionalProperties).toBeUndefined();
+  });
+});
