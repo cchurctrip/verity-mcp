@@ -102,7 +102,7 @@
 
 **Storage**: five tables on the Verity Supabase project (`mcp_oauth_clients`, `mcp_oauth_codes`, `mcp_oauth_tokens`, `mcp_oauth_refresh_tokens`, and `mcp_oauth_revoked_installations`, the block list of ended connections), all RLS-on, service-role only. The schema is owned by the parent repo.
 
-**Token format**: `vto_<base62>` for access tokens (1h TTL), opaque base62 for refresh tokens (30d TTL). Both stored as SHA-256 hex hashes (`token_hash` primary key on each table). Raw tokens never appear in any DB column or log line. Same hashing posture as `vtk_*` user keys per upstream `lib/apiKeyAuth.ts`.
+**Token format**: `vto_<base62>` for access tokens (1h TTL). Refresh tokens (30d TTL) have no prefix: random base62 at the first sign-in, then 64 hex characters derived from the token before (see "Repeated refresh tokens"). All are stored as SHA-256 hex hashes. Raw tokens never appear in a database column or a log line.
 
 **Canonical resource URI**: `https://mcp.verityskills.com` (lowercase, no path, no trailing slash, no fragment). `https://mcp.verityskills.com/mcp` is accepted as a second name of the same server in requests. Only the canonical form is ever stored, and only it passes the audience check (RFC 8707; `src/oauth-canonical.ts`).
 
@@ -111,8 +111,8 @@
 | Threat | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | Attacker registers a malicious `client_id` (e.g. `claude_desktop`) and intercepts authorization codes by claiming the same name. | Low | High | v1 allowlist-only registration. `client_id` is operator-controlled; no self-service path. Redirect-URI allowlist per client (arch review R4) limits where codes can land. |
-| Attacker presents a stolen refresh token from a victim's leaked browser storage. | Medium | High | Refresh-token rotation per RFC 6819 §5.2.2.3 (`src/oauth-token.ts:handleRefreshTokenGrant`); replay attempt revokes the family (`src/oauth-store.ts:revokeInstallationFamily`); legitimate client gets booted on next refresh, surfacing the breach. False-positive boot rate documented as <1% acceptable per arch review RISK 6. |
-| Attacker presents a forged `vto_*` access token. | Negligible | High | Token stored as SHA-256 hash in `mcp_oauth_tokens.token_hash`; verification compares hash of incoming bearer against stored hash (`src/upstream.ts:proxyToolCall` OAuth branch). No raw token in DB. Hash mismatch returns 401 with `WWW-Authenticate: Bearer realm=..., resource_metadata=...`. |
+| Attacker presents a stolen refresh token. | Medium | High | Every refresh token works once (rotation). A second use ends the connection (RFC 6819 §5.2.2.3): its installation id goes on the block list first, then access tokens are deleted and refresh tokens revoked (`src/oauth-store.ts:revokeInstallationFamily`). For 60 seconds after a rotation a repeat gets the same next token instead; the limits of that are in "Repeated refresh tokens" below. |
+| Attacker presents a forged or dead `vto_*` access token. | Negligible | High | The token is stored as a SHA-256 hash; the hash of the bearer is looked up (`src/upstream.ts:checkOauthToken`), then expiry and audience are checked. This runs before every method of `/mcp` and `POST /sse`, not only before a tool call. A failure is 401 with `error="invalid_token"`. A database fault is 503, never 401, so an outage does not sign people out. `vtk_*` keys cannot be judged here; Verity judges them on the call. |
 
 ### T. Tampering (OAuth)
 
@@ -144,9 +144,25 @@
 |---|---|---|---|
 | Attacker hammers `/oauth/token` with a single scraped code brute-forcing PKCE. | Medium | Medium | Per-code rate limit at `src/oauth-rate-limit.ts`: 11th request on one code hash returns 429 with `Retry-After: 60`. In-isolate map for Phase 1; KV upgrade is a follow-up. Authorization-code single-use plus PKCE constant-time compare already cover the brute-force class. |
 | Attacker hammers `/oauth/token` with junk codes to exhaust DB. | Medium | Medium | Hash-lookup on `mcp_oauth_codes.code_hash` is O(1) with B-tree index. Expired codes cleaned via cron (deferred Phase 1+ follow-up; TTL is 10 minutes per spec). Cloudflare WAF rule per-IP is a follow-up hardening. |
-| Refresh-token grant abuse: attacker holding 1 leaked token rotates infinitely. | Low | Low | A rotation marks the redeemed row as revoked and keeps it, so a later second use is recognized and ends the connection. Family revocation on replay if the attacker races the legitimate client. |
+| Refresh-token grant abuse: attacker holding 1 leaked token rotates infinitely. | Low | Medium | A rotation marks the redeemed row as revoked and KEEPS it, so a later second use is recognized and ends the connection. If the owner never refreshes again, nothing exposes the thief until the owner revokes. A repeat inside the 60 seconds adds an access token (1h), at most 20 of them per isolate, and no second refresh token. That gives a thief nothing new: the first answer already holds the refresh token, and all access tokens of the connection are deleted together when it ends (except those being stored at that very moment, see below). |
 | Discovery endpoints (`.well-known/oauth-*`) hammered for fingerprinting. | Low | Negligible | Static JSON responses, cacheable; Cloudflare CDN absorbs. |
 | Attacker floods registration or sign-in start, which need no secret, to bury log lines. | Medium | Low | 60 lines a minute per event and isolate, 300 for token requests, with a count of the lines left out (`src/oauth-log.ts`). Each event has its own budget. A second use of a token is always logged. |
+
+### Repeated refresh tokens
+
+Honest clients send one refresh token twice: a reply gets lost, or two servers of one cloud refresh together. Treating each repeat as theft signs people out. Handing out a new token for a repeat would give a thief a line of his own that nobody ever notices. So a repeat gets the SAME next token.
+
+- **How:** next token = HMAC-SHA256(`MCP_REFRESH_DERIVATION_SECRET`, installation id + the time the presented token was stored + presented token). Nothing is stored in plain text.
+- **When:** only after the address, the client, the audience and the expiry passed; at most 60 seconds after the first use; only if the first use was a rotation with a derived token (`last_used_at` = `revoked_at`); only while the next token is unused. Anything else ends the connection. After 20 repeats the answer is 429 and the connection stays (`src/oauth-rate-limit.ts`, per isolate).
+- **Invariant:** with one secret, a connection never has two live refresh tokens. Property tests in `tests/oauth-refresh-repeat.test.ts`.
+
+| Remaining risk | Likelihood | Impact | Position |
+|---|---|---|---|
+| A thief sends the stolen token within the 60 seconds (or first), and then holds the same next token as the owner. | Low | High | Accepted. Noticed when that token is used twice more than 60 seconds apart, normally at the next refresh. A thief who always refreshes within 60 seconds of the owner is not noticed. |
+| The secret leaks. | Low | High | The secret alone gives nothing. With it AND one refresh token of a connection, the next token can only be computed by someone who also knows when the database stored that token, to the microsecond. Answer: new secret, and end the connections concerned. |
+| The secret is missing or shorter than 32 characters. | Low | Low | Random tokens and no repeats. One case is worse than before: a second request that arrives while the first is still storing ends the connection. So never deploy without the secret. `/health` shows `refresh_repeat_ready: false`. |
+| The secret is changed. | Low | Low | A repeat across the change ends that one connection. Two requests at the very moment of the change can open a second line. Change the secret only if it leaked. |
+| A token insert that already passed the block-list check commits just after the deletion. | Negligible | Medium | At most the tokens being stored at that very moment; access tokens among them work for up to 1 hour. Its connection cannot get new tokens. The admin revoke avoids this with a row lock and a second pass; the Worker has neither. |
 
 ### E. Elevation of privilege (OAuth)
 

@@ -69,6 +69,15 @@ enabled = true
 #                                  the OAuth path; vtk_ + anonymous paths are
 #                                  unaffected.
 #
+#   MCP_REFRESH_DERIVATION_SECRET  used for one thing: to compute the refresh
+#                                  token that follows a given one, so a client
+#                                  that sends a token twice gets one successor.
+#                                  At least 32 characters. Set it without
+#                                  showing it: see docs/DEPLOY_RUNBOOK.md.
+#                                  Missing or shorter: a repeated refresh token
+#                                  ends the connection. Never reuse another
+#                                  secret here.
+#
 # MCP_DISCOVERY_STAGE is not a secret. "2" publishes the /mcp address and the
 # offline_access scope. Turn it on in a deployment of its own, by adding:
 #
