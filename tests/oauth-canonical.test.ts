@@ -127,7 +127,26 @@ describe('isCanonicalEquivalentResource (#25 part 7: SDK trailing-slash form)', 
 
   it('rejects a deeper path beyond bare slash', () => {
     expect(isCanonicalEquivalentResource('https://mcp.verityskills.com/oauth')).toBe(false);
-    expect(isCanonicalEquivalentResource('https://mcp.verityskills.com/mcp')).toBe(false);
+    expect(isCanonicalEquivalentResource('https://mcp.verityskills.com/mcp/x')).toBe(false);
+    expect(isCanonicalEquivalentResource('https://mcp.verityskills.com/mcp/')).toBe(false);
+    expect(isCanonicalEquivalentResource('https://mcp.verityskills.com/MCP')).toBe(false);
+    expect(isCanonicalEquivalentResource('https://mcp.verityskills.com//mcp')).toBe(false);
+  });
+
+  it('accepts the /mcp address, and nothing next to it', () => {
+    expect(isCanonicalEquivalentResource('https://mcp.verityskills.com/mcp')).toBe(true);
+    for (const bad of [
+      'https://mcp.verityskills.com/mcp?x=1',
+      'https://mcp.verityskills.com/mcp#x',
+      'https://u@mcp.verityskills.com/mcp',
+      'http://mcp.verityskills.com/mcp',
+      'https://mcp.verityskills.com.evil.example/mcp',
+      'https://mcp.verityskills.com:8443/mcp',
+    ]) {
+      expect(isCanonicalEquivalentResource(bad)).toBe(false);
+    }
+    // What is STORED must still be the short form.
+    expect(isCanonicalResourceUri('https://mcp.verityskills.com/mcp')).toBe(false);
   });
 
   it('rejects a query string', () => {

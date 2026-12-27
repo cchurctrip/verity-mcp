@@ -32,7 +32,7 @@
 import * as Sentry from '@sentry/cloudflare';
 
 import { readBearer } from './auth';
-import { handleMcpRequest, WWW_AUTHENTICATE_VALUE, type McpEnv } from './mcp';
+import { buildChallenge, handleMcpRequest, WWW_AUTHENTICATE_VALUE, type McpEnv } from './mcp';
 import {
   buildAuthorizationServerMetadata,
   buildProtectedResourceMetadata,
@@ -166,11 +166,10 @@ const handler = {
     // oauth-protected-resource/mcp returns 200), which is how this was
     // diagnosed.
     //
-    // Both forms return identical documents — the canonical resource value
-    // stays `https://mcp.verityskills.com` (host-only, no `/mcp` path) so
-    // audience binding for existing `vto_*` tokens (aud: canonical resource)
-    // continues to work unchanged. The path suffix in the metadata URL is
-    // purely a discovery-routing artifact, not a separate resource.
+    // Tokens are always bound to the short name `https://mcp.verityskills.com`.
+    // Both forms of the document say so until MCP_DISCOVERY_STAGE is '2';
+    // from then on the `/mcp` document names the `/mcp` address. Both names
+    // mean this one server. See src/oauth-discovery.ts.
     if (
       req.method === 'GET'
       && (url.pathname === '/.well-known/oauth-authorization-server'
@@ -178,12 +177,11 @@ const handler = {
     ) {
       return jsonResponse(buildAuthorizationServerMetadata(env), 200);
     }
-    if (
-      req.method === 'GET'
-      && (url.pathname === '/.well-known/oauth-protected-resource'
-        || url.pathname === '/.well-known/oauth-protected-resource/mcp')
-    ) {
-      return jsonResponse(buildProtectedResourceMetadata(env), 200);
+    if (req.method === 'GET' && url.pathname === '/.well-known/oauth-protected-resource') {
+      return jsonResponse(buildProtectedResourceMetadata(env, 'host'), 200);
+    }
+    if (req.method === 'GET' && url.pathname === '/.well-known/oauth-protected-resource/mcp') {
+      return jsonResponse(buildProtectedResourceMetadata(env, 'mcp'), 200);
     }
 
     // GET /authorize: 302 redirect to the consent UI on the Verity Next.js
@@ -264,13 +262,21 @@ const handler = {
       // client side. The consent UI re-validates either way, so a
       // tampered request reaching the consent UI directly still gets
       // the same enforcement. Client-provided values win (no overwrite).
-      if (!consentUrl.searchParams.has('scope')) {
+      //
+      // An empty value counts as missing (RFC 6749 §3.1).
+      //
+      // `offline_access` asks for a refresh token. Every client gets one
+      // anyway, so the wish needs no page of its own: `mcp:invoke` goes on,
+      // and the token reply names the scope that was granted. Any other
+      // scope passes through and the consent UI refuses it.
+      const scope = scopeForm(consentUrl.searchParams.get('scope'));
+      if (scope !== 'other') {
         consentUrl.searchParams.set('scope', 'mcp:invoke');
       }
-      if (!consentUrl.searchParams.has('resource')) {
+      if (!consentUrl.searchParams.get('resource')) {
         consentUrl.searchParams.set('resource', CANONICAL_RESOURCE_URI);
       }
-      if (!consentUrl.searchParams.has('code_challenge_method')) {
+      if (!consentUrl.searchParams.get('code_challenge_method')) {
         consentUrl.searchParams.set('code_challenge_method', 'S256');
       }
       // Canonicalize the resource: if the client sent a value that points
@@ -516,7 +522,7 @@ const handler = {
             headers: {
               ...CORS_HEADERS,
               'Content-Type': 'application/json',
-              'WWW-Authenticate': WWW_AUTHENTICATE_VALUE,
+              'WWW-Authenticate': buildChallenge(env, url.pathname),
             },
           },
         );

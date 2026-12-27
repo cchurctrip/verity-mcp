@@ -104,7 +104,7 @@
 
 **Token format**: `vto_<base62>` for access tokens (1h TTL), opaque base62 for refresh tokens (30d TTL). Both stored as SHA-256 hex hashes (`token_hash` primary key on each table). Raw tokens never appear in any DB column or log line. Same hashing posture as `vtk_*` user keys per upstream `lib/apiKeyAuth.ts`.
 
-**Canonical resource URI**: `https://mcp.verityskills.com` (lowercase, no path, no trailing slash, no fragment). Audience binding per RFC 8707; comparator at `src/oauth-canonical.ts`.
+**Canonical resource URI**: `https://mcp.verityskills.com` (lowercase, no path, no trailing slash, no fragment). `https://mcp.verityskills.com/mcp` is accepted as a second name of the same server in requests. Only the canonical form is ever stored, and only it passes the audience check (RFC 8707; `src/oauth-canonical.ts`).
 
 ### S. Spoofing (OAuth)
 
@@ -119,7 +119,7 @@
 | Threat | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | Attacker tampers `code_challenge` in flight between client and authorize endpoint to substitute their own verifier. | Negligible | High | HTTPS-only on `verityskills.com` and `mcp.verityskills.com` (HSTS via Cloudflare custom-domain default). PKCE S256 verifies `base64url(sha256(code_verifier)) === stored code_challenge` at the token endpoint (`src/oauth-crypto.ts:verifyPkceS256` with constant-time compare); substitution fails. |
-| Attacker tampers `resource` parameter to bind the token to a different MCP server. | Low | High | `/oauth/token` validates request `resource` against stored `mcp_oauth_codes.resource_uri` (exact match) AND against the canonical URI (`src/oauth-canonical.ts:isCanonicalResourceUri`). Mismatch returns `invalid_target` per RFC 8707 §3. Worker re-validates `aud_uri` on every tool call. |
+| Attacker tampers `resource` parameter to bind the token to a different MCP server. | Low | High | There is one resource, and every token is bound to the constant canonical URI. A `resource` that names another server is refused with `invalid_target` (RFC 8707). A missing one means the resource stored with the code or token, so leaving it out changes nothing. The Worker re-checks `aud_uri` on every tool call. |
 
 ### R. Repudiation (OAuth)
 
@@ -159,6 +159,10 @@
 ### Redirect-URI exact-match (Phase 1 boundary, Phase 2 validator)
 
 Per arch review R4: the redirect-URI exact-match logic must special-case `http://localhost:*/oauth/callback` for installed-app clients (Claude Desktop, Cursor, Gemini CLI) per RFC 8252 §7.3. The seeded sentinel `http://localhost:0/oauth/callback` in `mcp_oauth_clients.redirect_uris` is recognized by Phase 2's port-wildcard comparator at `lib/oauthMcp.ts`. Phase 1's `/oauth/token` validates `redirect_uri` strictly via equality against the stored value on the code row (`src/oauth-token.ts:handleAuthorizationCodeGrant`); the looser localhost-port-wildcard match runs at the authorize step on the Next.js side. Phase 1 documents the boundary; Phase 2 owns the validator implementation.
+
+### Published names (`MCP_DISCOVERY_STAGE`)
+
+Clients keep what they read in the metadata and send it back later. So the Worker first accepts a new value and publishes it in a later deployment. From stage `2` on, do not go back to a version that does not accept `https://mcp.verityskills.com/mcp`: it would refuse those clients at every refresh.
 
 ### Kill switches
 

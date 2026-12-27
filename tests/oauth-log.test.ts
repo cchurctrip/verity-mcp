@@ -23,7 +23,9 @@ describe('cleanCallback', () => {
     ['https://console.x.ai/connectors-oauth-exchange-code/', 'https://console.x.ai/connectors-oauth-exchange-code/'],
     ['cursor://anysphere.cursor-mcp/oauth/callback', 'cursor://anysphere.cursor-mcp/oauth/callback'],
     ['https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-48213377', 'https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-*'],
+    ['https://a.example/oauthCallbackHandler', 'https://a.example/oauthCallbackHandler'],
     // Dropped or masked.
+    ['https://a.example/cb/abcd-Efgh_ijkl-m', 'https://a.example/cb/*'],
     ['http://localhost:49866/callback', 'http://localhost/callback'],
     ['http://127.0.0.1:3334/oauth/callback', 'http://127.0.0.1/oauth/callback'],
     ['http://[::1]:3334/oauth/callback', 'http://[::1]/oauth/callback'],
@@ -169,7 +171,7 @@ describe('Sentry events', () => {
       breadcrumbs: [
         { message: `GET /cb?code=${CODE}&state=${CODE}` },
         { message: `refresh_token: ${REFRESH}, code: '${CODE}', next=%2Fcb%3Fcode%3D${CODE}` },
-        { data: { code: CODE, state: CODE, headers: [['Cookie', `sid ${CODE}`], ['x', 'y']] } },
+        { data: { pair: ['cookie', `sid ${CODE}`], code: CODE, state: CODE, headers: [['Cookie', `sid ${CODE}`], ['x', 'y']] } },
       ],
     };
     const out = JSON.stringify(scrubAuthorization(event as unknown as ErrorEvent));
@@ -183,6 +185,8 @@ describe('Sentry events', () => {
       message: 'exit code=500 state=open code: 42',
       extra: { code: 'oauth_misconfigured', state: 'open', list: [['accept', 'text/html'], ['a', 'b', 'c']] },
     };
-    expect(scrubAuthorization(event as unknown as ErrorEvent)).toEqual(event);
+    // A copy, because the filter changes the event in place.
+    const before = structuredClone(event);
+    expect(scrubAuthorization(event as unknown as ErrorEvent)).toEqual(before);
   });
 });

@@ -26,7 +26,6 @@ export const OAUTH_REASONS = [
   'redirect_missing',
   'client_missing',
   'refresh_missing',
-  'resource_missing',
   'resource_wrong',
   'code_rate_limited',
   'code_unknown',

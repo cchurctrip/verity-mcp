@@ -30,10 +30,23 @@
 // still advertises the resource but reports no authorization servers so
 // MCP clients know not to attempt OAuth.
 
-import { CANONICAL_RESOURCE_URI } from './oauth-canonical';
+import { CANONICAL_RESOURCE_URI, MCP_PATH_RESOURCE_URI } from './oauth-canonical';
 
 export interface OauthDiscoveryEnv {
   MCP_OAUTH_KILL_SWITCH?: string;
+  /**
+   * '2' publishes the `/mcp` name of the server and the `offline_access`
+   * scope. Anything else publishes what older versions published.
+   *
+   * Clients keep what they read here and send it back later. So a version
+   * that ACCEPTS the new values must be live first, and stay the oldest
+   * version we go back to. That is why publishing is a separate deployment.
+   */
+  MCP_DISCOVERY_STAGE?: string;
+}
+
+export function advertisesMcpPath(env: OauthDiscoveryEnv): boolean {
+  return env.MCP_DISCOVERY_STAGE === '2';
 }
 
 // Worker-hosted authorize entry point. The Worker 302s to the cross-host
@@ -76,7 +89,9 @@ export function buildAuthorizationServerMetadata(env: OauthDiscoveryEnv): Record
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
-    scopes_supported: ['mcp:invoke'],
+    // `offline_access` only here, never in the resource document or in a 401
+    // (MCP 2026-07-28, "Refresh Tokens").
+    scopes_supported: advertisesMcpPath(env) ? ['mcp:invoke', 'offline_access'] : ['mcp:invoke'],
     token_endpoint_auth_methods_supported: ['none'],
   };
 
@@ -123,11 +138,19 @@ export function buildAuthorizationServerMetadata(env: OauthDiscoveryEnv): Record
  * Kill-switch: clears `authorization_servers` so MCP clients know not to
  * attempt OAuth and fall back to the bearer path documented in the manifest.
  */
-export function buildProtectedResourceMetadata(env: OauthDiscoveryEnv): Record<string, unknown> {
+export function buildProtectedResourceMetadata(
+  env: OauthDiscoveryEnv,
+  documentFor: 'host' | 'mcp' = 'host',
+): Record<string, unknown> {
   const killed = env.MCP_OAUTH_KILL_SWITCH === 'on';
 
   return {
-    resource: CANONICAL_RESOURCE_URI,
+    // The document at `/.well-known/oauth-protected-resource/mcp` names the
+    // `/mcp` address, because a strict client compares the two.
+    resource:
+      documentFor === 'mcp' && advertisesMcpPath(env)
+        ? MCP_PATH_RESOURCE_URI
+        : CANONICAL_RESOURCE_URI,
     authorization_servers: killed ? [] : [CANONICAL_RESOURCE_URI],
     bearer_methods_supported: ['header'],
     resource_documentation: 'https://verityskills.com/skills',
@@ -135,3 +158,10 @@ export function buildProtectedResourceMetadata(env: OauthDiscoveryEnv): Record<s
 }
 
 export const RESOURCE_METADATA_URL_EXPORT = RESOURCE_METADATA_URL;
+
+/** The metadata document a 401 points to, for the address that was called. */
+export function resourceMetadataUrl(env: OauthDiscoveryEnv, calledPath: string): string {
+  return calledPath === '/mcp' && advertisesMcpPath(env)
+    ? `${RESOURCE_METADATA_URL}/mcp`
+    : RESOURCE_METADATA_URL;
+}

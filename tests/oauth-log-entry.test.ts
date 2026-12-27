@@ -93,8 +93,6 @@ it.each<[string, Record<string, string>, Record<string, unknown> | null]>([
   ['redirect_missing', { ...CODE, redirect_uri: '' }, null],
   ['client_missing', { ...CODE, client_id: '' }, null],
   ['resource_wrong', { ...CODE, resource: 'https://evil.example' }, null],
-  ['resource_missing', { ...CODE, resource: '' }, null],
-  ['resource_missing', { ...REFRESH, resource: '' }, null],
   ['code_unknown', CODE, null],
   ['code_reused', CODE, { used_at: PAST }],
   ['code_expired', CODE, { expires_at: PAST }],
