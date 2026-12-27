@@ -199,32 +199,39 @@ export async function claimRefreshTokenForRotation(
 /** What each step of a deletion answered. No database text: these go into a log line. */
 export type RevokeStep = 'ok' | 'network' | `http_${number}`;
 export interface RevokeOutcome {
+  fence: RevokeStep;
   access: RevokeStep;
   refresh: RevokeStep;
 }
 
 /**
- * Family revocation: mark every access + refresh token row sharing an
- * `installation_id` as revoked. Triggered on (a) refresh-token replay (the
- * RFC 6819 §5.2.2.3 family-revocation path) and (b) authorization-code
- * replay (defense in depth).
+ * Ends one connection: used when a refresh token or a sign-in code is used
+ * twice (RFC 6819 §5.2.2.3).
  *
- * Implementation:
- *   - Access tokens have no `revoked_at` column; we DELETE the rows instead.
- *     The Worker validates by hash lookup; a missing row reads as 401.
- *   - Refresh tokens have `revoked_at`; we set it to the current ISO so the
- *     admin UI can audit the revocation later.
+ * Order matters:
+ *   1. Record the connection in mcp_oauth_revoked_installations. A trigger in
+ *      the database refuses any token stored after this row is committed. An
+ *      insert running at the same moment can still get through; see the
+ *      follow-up (B6).
+ *   2. Delete the access tokens (they have no revoked_at; a missing row reads
+ *      as 401).
+ *   3. Mark the refresh tokens as revoked, and keep the rows.
  *
- * A failed step never stops the next one. The caller logs what each step
- * answered.
+ * A failed step never stops the next one. A later sign-in gets a new
+ * installation id, so the person can connect again at once.
  */
 export async function revokeInstallationFamily(
   db: SupabaseClient,
   installationId: string,
+  userId: string,
   revokedAtIso: string,
 ): Promise<RevokeOutcome> {
   const filter = `installation_id=eq.${encodeURIComponent(installationId)}`;
 
+  const fence = await db.insert('mcp_oauth_revoked_installations', {
+    installation_id: installationId,
+    user_id: userId,
+  });
   const access = await db.remove<OauthTokenRow>('mcp_oauth_tokens', filter);
   const refresh = await db.update<OauthRefreshTokenRow>(
     'mcp_oauth_refresh_tokens',
@@ -232,7 +239,31 @@ export async function revokeInstallationFamily(
     { revoked_at: revokedAtIso },
   );
 
-  return { access: step(access), refresh: step(refresh) };
+  return {
+    // A duplicate means the row is there already, which is what we want.
+    fence: isDuplicateRow(fence) ? 'ok' : step(fence),
+    access: step(access),
+    refresh: step(refresh),
+  };
+}
+
+/**
+ * True when an insert failed because the row exists (SQLSTATE 23505). The
+ * status alone does not say so: PostgREST also answers 409 for a missing
+ * foreign key (23503), and then nothing was stored.
+ */
+export function isDuplicateRow(result: SupabaseResult<unknown>): boolean {
+  return result.kind === 'http_error' && result.status === 409 && sqlState(result.body) === '23505';
+}
+
+/** The SQLSTATE in a PostgREST error body, or null. */
+export function sqlState(body: string): string | null {
+  try {
+    const code = (JSON.parse(body) as { code?: unknown } | null)?.code;
+    return typeof code === 'string' ? code : null;
+  } catch {
+    return null;
+  }
 }
 
 function step(result: SupabaseResult<unknown>): RevokeStep {

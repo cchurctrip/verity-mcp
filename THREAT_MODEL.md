@@ -100,7 +100,7 @@
 
 **Surface added 2026-05-22.** The Worker becomes both an OAuth resource server (validates `vto_*` access tokens at `tools/call`) and an OAuth authorization-server token endpoint (`POST /oauth/token`). The consent UI lives on the Next.js side (`verityskills.com/oauth/mcp/authorize`, Phase 2) and is reviewed in `cchurctrip/verity:THREAT_MODEL.md`. The pre-existing `vtk_*` user-API-key path stays as a parallel install option indefinitely.
 
-**Storage**: four tables on the Verity Supabase project (`mcp_oauth_clients`, `mcp_oauth_codes`, `mcp_oauth_tokens`, `mcp_oauth_refresh_tokens`), all RLS-on, service-role only. Schema owned by Phase 0 migrations 046/047/048.
+**Storage**: five tables on the Verity Supabase project (`mcp_oauth_clients`, `mcp_oauth_codes`, `mcp_oauth_tokens`, `mcp_oauth_refresh_tokens`, and `mcp_oauth_revoked_installations`, the block list of ended connections), all RLS-on, service-role only. The schema is owned by the parent repo.
 
 **Token format**: `vto_<base62>` for access tokens (1h TTL), opaque base62 for refresh tokens (30d TTL). Both stored as SHA-256 hex hashes (`token_hash` primary key on each table). Raw tokens never appear in any DB column or log line. Same hashing posture as `vtk_*` user keys per upstream `lib/apiKeyAuth.ts`.
 
@@ -144,7 +144,7 @@
 |---|---|---|---|
 | Attacker hammers `/oauth/token` with a single scraped code brute-forcing PKCE. | Medium | Medium | Per-code rate limit at `src/oauth-rate-limit.ts`: 11th request on one code hash returns 429 with `Retry-After: 60`. In-isolate map for Phase 1; KV upgrade is a follow-up. Authorization-code single-use plus PKCE constant-time compare already cover the brute-force class. |
 | Attacker hammers `/oauth/token` with junk codes to exhaust DB. | Medium | Medium | Hash-lookup on `mcp_oauth_codes.code_hash` is O(1) with B-tree index. Expired codes cleaned via cron (deferred Phase 1+ follow-up; TTL is 10 minutes per spec). Cloudflare WAF rule per-IP is a follow-up hardening. |
-| Refresh-token grant abuse: attacker holding 1 leaked token rotates infinitely. | Low | Low | Each rotation hard-deletes the redeemed refresh row, so the same attacker presenting the same old token after the first redeem hits the `unknown_token` branch. Family revocation on replay if the attacker races the legitimate client. |
+| Refresh-token grant abuse: attacker holding 1 leaked token rotates infinitely. | Low | Low | A rotation marks the redeemed row as revoked and keeps it, so a later second use is recognized and ends the connection. Family revocation on replay if the attacker races the legitimate client. |
 | Discovery endpoints (`.well-known/oauth-*`) hammered for fingerprinting. | Low | Negligible | Static JSON responses, cacheable; Cloudflare CDN absorbs. |
 | Attacker floods registration or sign-in start, which need no secret, to bury log lines. | Medium | Low | 60 lines a minute per event and isolate, 300 for token requests, with a count of the lines left out (`src/oauth-log.ts`). Each event has its own budget. A second use of a token is always logged. |
 

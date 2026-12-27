@@ -185,10 +185,74 @@ Fully quit Claude Desktop (Cmd-Q), relaunch. Open a new conversation, ask: "Use 
 ## Operational notes
 
 - **Rotate `SENTRY_DSN`:** repeat Step 3.
-- **Roll back a bad deploy:** `npx wrangler rollback --env production` reverts to the previous version.
+- **Roll back a bad deploy:** `npx wrangler rollback <version-id> --env production`, with the id you noted before the deployment. Do not leave the id out: setting a secret also creates a version, so "the previous one" may not be the one you mean.
 - **Watch live traffic:** `npx wrangler tail --env production` streams the structured log lines.
 - **Disable a single tool:** `echo "<tool-name>" | npx wrangler secret put MCP_TOOLS_DISABLED --env production`. Effects are global immediately.
 - **Take the whole worker offline:** `echo "on" | npx wrangler secret put MCP_KILL_SWITCH --env production`. `/health` stays reachable; the smoke cron records `status=skipped`.
+
+## Sign-in update: two deployments
+
+The first makes the Worker accept more and answer repeated refresh tokens. The second publishes the new address and checks sign-in tokens on every request. Leave at least a day between them.
+
+The order protects connections. A 401 on every request makes a client refresh several times at once, and only a Worker with a working `MCP_REFRESH_DERIVATION_SECRET` survives that. So the pull request "check tokens on every method" is merged only after deployment 1 is live and `/health` shows `refresh_repeat_ready: true`.
+
+### Before each deployment
+
+```bash
+cd ~/workspace/verity-mcp && git checkout main && git pull --ff-only && npm ci
+npx wrangler deployments status --env production    # note the version id: this is the way back
+curl -s https://mcp.verityskills.com/health         # note "commit"
+```
+
+### Deployment 1: accept
+
+**Do not deploy a commit whose `/health` has no `refresh_repeat_ready` field.** Such a commit ends connections that send a refresh token twice, and does not answer the repeat yet. Check before you deploy: `grep refresh_repeat_ready src/index.ts` must find it.
+
+```bash
+# Makes a random secret and hands it to Cloudflare. It is never shown.
+openssl rand -hex 32 | npx wrangler secret put MCP_REFRESH_DERIVATION_SECRET --env production
+
+# Shows the name only. Without the secret nothing is deployed.
+npx wrangler secret list --env production | grep MCP_REFRESH_DERIVATION_SECRET && npm run deploy
+curl -s https://mcp.verityskills.com/health
+```
+
+`secret put` goes live at once, as a new version of the code that is running. That code ignores the secret. `npm run deploy` ends with the probe; every line must say PASS. In `/health`, `commit` must be the new one and `refresh_repeat_ready` must be `true`.
+
+Then use one assistant that was connected BEFORE the deployment, more than an hour after its last use, so that it has to refresh. Watch it:
+
+```bash
+npx wrangler tail --env production --format json | grep --line-buffered '\\"kind\\":\\"oauth\\"'
+```
+
+Expect a line with `"grant":"refresh_token"` and `"reason":"ok"`, and an answer in the assistant.
+
+### Deployment 2: publish
+
+First check deployment 1. Stop if this does not print `true`:
+
+```bash
+curl -s https://mcp.verityskills.com/health | jq .refresh_repeat_ready
+```
+
+Merge two pull requests: "check tokens on every method", and the one that adds `MCP_DISCOVERY_STAGE = "2"` to `wrangler.toml`. Do "Before each deployment" again: the way back is now deployment 1. Then:
+
+```bash
+npm run deploy
+curl -s https://mcp.verityskills.com/.well-known/oauth-protected-resource/mcp   # "resource" ends in /mcp
+```
+
+### The way back
+
+```bash
+npx wrangler rollback <version-id> --env production
+curl -s https://mcp.verityskills.com/health
+```
+
+- After deployment 1: back to the id noted before it. Connections that worked before stay. Clients that first connected after deployment 1 and send no `resource`, or the `/mcp` address, fail until you deploy again.
+- After deployment 2: only back to deployment 1. An older version refuses clients that learned the `/mcp` address.
+- If only repeated refresh tokens are the problem: also go back to the id noted before deployment 1. Never delete the secret while the new code is live: that ends connections that send a refresh token twice.
+- Before you deploy again after going back: set the secret again, check that its name is listed, and check `refresh_repeat_ready` in `/health` afterwards.
 
 ## Dependabot secret-scope mirror (one-time, for Codex CI on bot PRs)
 
