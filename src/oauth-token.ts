@@ -54,6 +54,8 @@ import {
   insertRefreshToken,
   markCodeUsedIfUnused,
   revokeInstallationFamily,
+  sqlState,
+  type OauthRefreshTokenRow,
   type RevokeOutcome,
 } from './oauth-store';
 
@@ -272,7 +274,7 @@ async function handleAuthorizationCodeGrant(
     await endConnection(db, 'authorization_code_replay', row);
     return errorResponse('invalid_grant', 'authorization code already used', 400, 'code_reused');
   }
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
+  if (isExpired(row.expires_at)) {
     return errorResponse('invalid_grant', 'authorization code expired', 400, 'code_expired');
   }
   if (row.client_id !== clientId) {
@@ -350,16 +352,9 @@ async function handleAuthorizationCodeGrant(
 }
 
 /**
- * refresh_token grant: validate the refresh token, rotate it (soft-delete by
- * setting revoked_at on the presented row, mint a fresh access+refresh pair
- * sharing the same
- * presented row, mint a fresh access+refresh pair sharing the same
- * installation_id). If the presented refresh token cannot be found, this MAY
- * be a replay attack on a previously-rotated family; revoke the whole family
- * just in case.
- *
- * Per RFC 6819 §5.2.2.3, replay-revocation is the documented mitigation for
- * refresh-token theft.
+ * refresh_token grant. Every refresh token works once and is then replaced. A
+ * second use ends the connection (RFC 6819 §5.2.2.3). An unknown token ends
+ * nothing: without its row we do not know the connection.
  */
 async function handleRefreshTokenGrant(
   params: Record<string, string>,
@@ -382,41 +377,37 @@ async function handleRefreshTokenGrant(
   const refreshHash = await sha256Hex(refreshToken);
   const lookup = await findRefreshTokenByHash(db, refreshHash);
   if (lookup.kind !== 'ok') return storageFault(lookup);
-  if (lookup.rows.length === 0) {
-    // Could be a replay against a previously-redeemed refresh token. We do
-    // not know the family without the row, so we cannot revoke; we surface
-    // invalid_grant. The defense-in-depth revocation on replay happens
-    // below when the row IS found but already marked revoked.
+  const row = lookup.rows[0];
+  if (row === undefined) {
+    // Without the row we do not know the connection, so there is nothing to end.
     return errorResponse('invalid_grant', 'refresh token not recognized', 400, 'refresh_unknown');
   }
 
-  const row = lookup.rows[0]!;
-
-  if (row.revoked_at !== null) {
-    // The legitimate client may have rotated; an attacker presenting the old
-    // token would hit this row. Revoke the entire family per RFC 6819 §5.2.2.3.
-    // Awaited (iter-5: silent-failure review) so a partial-revoke lastError
-    // is logged before the response goes out. This is the load-bearing
-    // path for refresh-token reuse-detection; the iter-4 hard-delete
-    // rotation would have made this path unreachable (row would not exist),
-    // so the iter-5 soft-delete claim is the structural fix.
-    await endConnection(db, 'refresh_token_replay', row);
-    return errorResponse('invalid_grant', 'refresh token revoked', 400, 'refresh_reused');
+  // Wrong client: refuse and change nothing.
+  if (row.client_id !== clientId) {
+    return errorResponse(
+      'invalid_grant',
+      'client_id does not match refresh token',
+      400,
+      'client_mismatch',
+    );
   }
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
+  // Before the expiry, because an expired token can end the connection.
+  if (!isCanonicalResourceUri(row.aud_uri)) {
+    return errorResponse(
+      'invalid_target',
+      'stored refresh aud_uri is not canonical',
+      400,
+      'stored_audience_wrong',
+    );
+  }
+  if (isExpired(row.expires_at)) {
+    // Used AND expired is still a second use. Without this, a customer who
+    // comes back after 30 days would not expose a thief who kept refreshing.
+    if (row.revoked_at !== null) return refuseReuse(db, row);
     return errorResponse('invalid_grant', 'refresh token expired', 400, 'refresh_expired');
   }
-  if (row.client_id !== clientId) {
-    return errorResponse('invalid_grant', 'client_id does not match refresh token', 400, 'client_mismatch');
-  }
-  // Canonical-form check (parallel to the authorization_code path) instead
-  // of strict equality, so a stored aud_uri that differs only on case /
-  // explicit-default-port from the canonical constant does not falsely
-  // reject the refresh. The request resource was already canonical-checked
-  // above; if both pass, they are functionally equivalent.
-  if (!isCanonicalResourceUri(row.aud_uri)) {
-    return errorResponse('invalid_target', 'stored refresh aud_uri is not canonical', 400, 'stored_audience_wrong');
-  }
+  if (row.revoked_at !== null) return refuseReuse(db, row);
 
   // Atomic claim-via-revoke: the UPDATE filters on revoked_at=is.null at
   // the SQL layer, so two concurrent refresh-token grants presenting the
@@ -448,87 +439,106 @@ async function handleRefreshTokenGrant(
     new Date().toISOString(),
   );
   if (claim.kind !== 'ok') return storageFault(claim, 500);
-  if (claim.rows.length === 0) {
-    // Race loser, OR the row was revoked between our SELECT and our
-    // claim UPDATE. Either way, the legitimate path mints once; we abort.
-    return errorResponse('invalid_grant', 'refresh token already consumed or revoked', 400, 'refresh_race_lost');
-  }
+  if (claim.rows.length === 0) return raceLost();
 
-  // Normalize the audience binding to the canonical constant (iter-5):
-  // row.aud_uri already passed isCanonicalResourceUri above, so storing
-  // the constant keeps the resource-server check at src/upstream.ts a
-  // byte-for-byte equality even when the original stored value was a
-  // canonical equivalent (mixed-case host, explicit default port).
-  return mintTokenPair(db, {
+  return mintTokenPair(db, grantOf(row));
+}
+
+async function refuseReuse(db: Db, row: OauthRefreshTokenRow): Promise<OauthTokenResponse> {
+  await endConnection(db, 'refresh_token_replay', row);
+  return errorResponse('invalid_grant', 'refresh token revoked', 400, 'refresh_reused');
+}
+
+function raceLost(): OauthTokenResponse {
+  return errorResponse(
+    'invalid_grant',
+    'refresh token already consumed or revoked',
+    400,
+    'refresh_race_lost',
+  );
+}
+
+interface Grant {
+  clientId: string;
+  userId: string;
+  scope: string;
+  audUri: string;
+  installationId: string;
+}
+
+// The audience is always stored as the canonical constant. The row passed
+// isCanonicalResourceUri before we get here.
+function grantOf(row: OauthRefreshTokenRow): Grant {
+  return {
     clientId: row.client_id,
     userId: row.user_id,
     scope: row.scope,
     audUri: CANONICAL_RESOURCE_URI,
     installationId: row.installation_id,
+  };
+}
+
+/** Stores a new access token and returns it, or the refusal. */
+async function mintAccessToken(db: Db, grant: Grant): Promise<string | OauthTokenResponse> {
+  const accessToken = `${ACCESS_TOKEN_PREFIX}${randomTokenSuffix(32)}`;
+  const inserted = await insertAccessToken(db, {
+    token_hash: await sha256Hex(accessToken),
+    client_id: grant.clientId,
+    user_id: grant.userId,
+    scope: grant.scope,
+    aud_uri: grant.audUri,
+    installation_id: grant.installationId,
+    expires_at: new Date(Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString(),
   });
+  if (inserted.kind === 'ok') return accessToken;
+  return isFencedInstallation(inserted) ? fencedGrant() : storageFault(inserted, 500);
 }
 
 /**
- * Mint a fresh access + refresh token pair sharing one installation_id.
- * Used by both the authorization_code and refresh_token grants.
+ * Stores and returns a new access token and refresh token of one connection.
  */
 async function mintTokenPair(
   db: Db,
-  args: {
-    clientId: string;
-    userId: string;
-    scope: string;
-    audUri: string;
-    installationId: string;
-  },
+  grant: Grant,
 ): Promise<OauthTokenResponse> {
-  const accessToken = `${ACCESS_TOKEN_PREFIX}${randomTokenSuffix(32)}`;
+  const access = await mintAccessToken(db, grant);
+  if (typeof access !== 'string') return access;
+
   const refreshToken = randomTokenSuffix(32);
-  const accessHash = await sha256Hex(accessToken);
   const refreshHash = await sha256Hex(refreshToken);
-
-  const accessExpires = new Date(Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
-  const refreshExpires = new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString();
-
-  const accessIns = await insertAccessToken(db, {
-    token_hash: accessHash,
-    client_id: args.clientId,
-    user_id: args.userId,
-    scope: args.scope,
-    aud_uri: args.audUri,
-    installation_id: args.installationId,
-    expires_at: accessExpires,
-  });
-  if (accessIns.kind !== 'ok') {
-    if (isFencedInstallation(accessIns)) return fencedGrant();
-    return storageFault(accessIns, 500);
-  }
-
-  const refreshIns = await insertRefreshToken(db, {
+  const inserted = await insertRefreshToken(db, {
     token_hash: refreshHash,
-    client_id: args.clientId,
-    user_id: args.userId,
-    scope: args.scope,
-    aud_uri: args.audUri,
-    installation_id: args.installationId,
-    expires_at: refreshExpires,
+    client_id: grant.clientId,
+    user_id: grant.userId,
+    scope: grant.scope,
+    aud_uri: grant.audUri,
+    installation_id: grant.installationId,
+    expires_at: new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString(),
   });
-  if (refreshIns.kind !== 'ok') {
+  if (inserted.kind !== 'ok') {
     // The access row may already exist; it is never returned, and the admin revoke's second pass removes it.
-    if (isFencedInstallation(refreshIns)) return fencedGrant();
-    return storageFault(refreshIns, 500);
+    if (isFencedInstallation(inserted)) return fencedGrant();
+    return storageFault(inserted, 500);
   }
+  return tokenReply(access, refreshToken, grant.scope, 'ok');
+}
 
+function tokenReply(
+  accessToken: string,
+  refreshToken: string,
+  scope: string,
+  reason: OauthReason,
+): OauthTokenResponse {
   return {
     body: {
       access_token: accessToken,
       token_type: 'Bearer',
       expires_in: ACCESS_TOKEN_TTL_SECONDS,
       refresh_token: refreshToken,
-      scope: args.scope,
+      scope,
     },
     status: 200,
-    reason: 'ok',
+    reason,
   };
 }
 
@@ -544,6 +554,11 @@ function wrongResource(): OauthTokenResponse {
     400,
     'resource_wrong',
   );
+}
+
+/** An unreadable date counts as expired. */
+function isExpired(expiresAt: string): boolean {
+  return !(Date.parse(expiresAt) > Date.now());
 }
 
 /** A database fault. The reply and the log carry no text from the database. */
@@ -584,12 +599,7 @@ function errorResponse(
  */
 export function isFencedInstallation(result: { kind: string; status?: unknown; body?: unknown }): boolean {
   if (result.kind !== 'http_error' || result.status !== 400 || typeof result.body !== 'string') return false;
-  try {
-    const parsed = JSON.parse(result.body) as { code?: unknown };
-    return parsed !== null && typeof parsed === 'object' && parsed.code === 'VR962';
-  } catch {
-    return false;
-  }
+  return sqlState(result.body) === 'VR962';
 }
 
 function fencedGrant(): OauthTokenResponse {
@@ -603,14 +613,15 @@ function fencedGrant(): OauthTokenResponse {
 async function endConnection(
   db: Db,
   cause: 'authorization_code_replay' | 'refresh_token_replay',
-  row: { installation_id: string },
+  row: { installation_id: string; user_id: string },
 ): Promise<void> {
   const outcome: RevokeOutcome = await revokeInstallationFamily(
     db,
     row.installation_id,
+    row.user_id,
     new Date().toISOString(),
   );
-  if (outcome.access !== 'ok' || outcome.refresh !== 'ok') {
+  if (outcome.fence !== 'ok' || outcome.access !== 'ok' || outcome.refresh !== 'ok') {
     console.error(
       JSON.stringify({
         ts: new Date().toISOString(),

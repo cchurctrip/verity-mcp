@@ -106,6 +106,53 @@ export function randomTokenSuffix(byteLen: number = 32): string {
   return out;
 }
 
+/** Shorter secrets are treated as absent, so a typo cannot weaken the derivation. */
+export const MIN_REFRESH_SECRET_LENGTH = 32;
+
+/**
+ * The refresh token that follows `presented`. The same input always gives the
+ * same output, so a client that sends one refresh token twice (a lost reply,
+ * two servers of one cloud) gets one next token and not two.
+ *
+ * HMAC-SHA256 with a Worker secret: whoever holds a token but not the secret
+ * cannot compute the next one. The label separates this use from any other
+ * use of the secret. The installation id ties the result to one connection.
+ * `createdAt` is the moment the database stored the presented token. It never
+ * leaves the database, so the secret and one token are not enough to compute
+ * all later tokens.
+ *
+ * Returns null without a usable secret. The caller then mints a random token
+ * and answers no repeats.
+ */
+export async function deriveNextRefreshToken(
+  secret: string | undefined,
+  presented: string,
+  installationId: string,
+  createdAt: string,
+): Promise<string | null> {
+  if (!hasRefreshSecret(secret)) return null;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const message = JSON.stringify([
+    'verity-mcp/next-refresh-token/v1',
+    installationId,
+    createdAt,
+    presented,
+  ]);
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(message)));
+  return Array.from(mac, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function hasRefreshSecret(secret: string | undefined): secret is string {
+  return typeof secret === 'string' && secret.trim().length >= MIN_REFRESH_SECRET_LENGTH;
+}
+
 /**
  * URL-safe base64 (RFC 4648 §5) without trailing '=' padding. Used to encode
  * the SHA-256 PKCE digest in S256 verification.
