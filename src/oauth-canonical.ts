@@ -20,6 +20,9 @@
 
 export const CANONICAL_RESOURCE_URI = 'https://mcp.verityskills.com';
 
+/** The other accepted name. Never stored; see isCanonicalEquivalentResource. */
+export const MCP_PATH_RESOURCE_URI = `${CANONICAL_RESOURCE_URI}/mcp`;
+
 /**
  * Returns true iff the candidate string equals the canonical resource URI
  * after normalization. Defensive against:
@@ -97,6 +100,9 @@ export function isCanonicalResourceUri(candidate: string | undefined | null): bo
  *   - 'https://mcp.verityskills.com/'        (bare slash, SDK form)
  *   - 'https://MCP.VerityskiLLs.com'         (host case-folds)
  *   - 'https://mcp.verityskills.com:443'     (explicit default port)
+ *   - 'https://mcp.verityskills.com/mcp'     (the address people type in; the
+ *                                             MCP text of 2026-07-28 names this
+ *                                             form as a valid server URI)
  *
  * Rejects (returns false):
  *   - 'https://mcp.verityskills.com/oauth'   (deeper path)
@@ -124,12 +130,10 @@ export function isCanonicalEquivalentResource(candidate: string | undefined | nu
   if (parsed.username !== '' || parsed.password !== '') return false;
   if (parsed.search !== '') return false;
   if (parsed.hash !== '') return false;
-  // Accept '' (no path) or '/' (bare slash). Reject any deeper path. The
-  // WHATWG URL parser always normalizes pathname to '/' even when the input
-  // has no slash, so we check the raw string for the slash boundary too:
-  // the canonical form ends at the authority.
-  if (parsed.pathname !== '' && parsed.pathname !== '/') return false;
-  return true;
+  // Accept '' (no path), '/' (bare slash) and '/mcp' (the MCP endpoint of
+  // this same server). Reject every other path. There is one resource here;
+  // both names mean it, and only the short one is ever stored.
+  return parsed.pathname === '' || parsed.pathname === '/' || parsed.pathname === '/mcp';
 }
 
 /**

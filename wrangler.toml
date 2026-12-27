@@ -69,6 +69,12 @@ enabled = true
 #                                  the OAuth path; vtk_ + anonymous paths are
 #                                  unaffected.
 #
-# None of the four are set here; all four live as Wrangler secrets per env.
+# MCP_DISCOVERY_STAGE is not a secret. "2" publishes the /mcp address and the
+# offline_access scope. Turn it on in a deployment of its own, by adding:
+#
+#   [env.production.vars]
+#   MCP_DISCOVERY_STAGE = "2"
+#
+# None of the secrets are set here; they live as Wrangler secrets per env.
 # Section kept as documentation only so a future reviewer can grep "OAuth"
 # in this file and find the wiring.

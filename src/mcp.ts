@@ -50,10 +50,11 @@
 
 import { readBearer } from './auth';
 import { generateRequestId, type OutcomeKind } from './observability';
+import { resourceMetadataUrl, type OauthDiscoveryEnv } from './oauth-discovery';
 import { proxyToolCall, type ProxyEnv, type ProxyOutcome } from './upstream';
 import { TOOLS, type Tool } from './tools';
 
-export type McpEnv = ProxyEnv;
+export type McpEnv = ProxyEnv & OauthDiscoveryEnv;
 
 export const PROTOCOL_VERSION = '2025-03-26';
 export const SERVER_INFO = { name: 'verity-mcp', version: '1.0.0' } as const;
@@ -70,6 +71,11 @@ export const SERVER_INFO = { name: 'verity-mcp', version: '1.0.0' } as const;
 // one place.
 export const WWW_AUTHENTICATE_VALUE =
   'Bearer realm="mcp.verityskills.com", resource_metadata="https://mcp.verityskills.com/.well-known/oauth-protected-resource"';
+
+/** The WWW-Authenticate value of a 401, for the address that was called. */
+export function buildChallenge(env: OauthDiscoveryEnv, calledPath: string): string {
+  return `Bearer realm="mcp.verityskills.com", resource_metadata="${resourceMetadataUrl(env, calledPath)}"`;
+}
 
 // JSON-RPC 2.0 id is `string | number | null` per spec § 4. Requests without
 // an id (notifications) are not supported here: the property test predicate
@@ -202,7 +208,11 @@ export interface McpResponse {
 // For upstream non-2xx forwards (401/402/403) set isError: true so MCP
 // clients render the failure to the user rather than treat the error
 // body as a successful tool result.
-export function outcomeToResponse(outcome: ProxyOutcome, id: JsonRpcId): McpResponse {
+export function outcomeToResponse(
+  outcome: ProxyOutcome,
+  id: JsonRpcId,
+  challenge: string = WWW_AUTHENTICATE_VALUE,
+): McpResponse {
   switch (outcome.kind) {
     case 'forward': {
       const isError = outcome.status < 200 || outcome.status >= 300;
@@ -254,7 +264,7 @@ export function outcomeToResponse(outcome: ProxyOutcome, id: JsonRpcId): McpResp
       // from there.
       const headers =
         outcome.status === 401
-          ? { 'WWW-Authenticate': WWW_AUTHENTICATE_VALUE }
+          ? { 'WWW-Authenticate': challenge }
           : undefined;
       // MCP 2025-06-18: when a tool advertises an outputSchema in tools/list,
       // strict clients (mcp-remote 0.1.37, Cursor 1.x, Claude Desktop SDK)
@@ -311,7 +321,7 @@ export function outcomeToResponse(outcome: ProxyOutcome, id: JsonRpcId): McpResp
           get_started: 'https://verityskills.com/signup',
         },
         status: 401,
-        headers: { 'WWW-Authenticate': WWW_AUTHENTICATE_VALUE },
+        headers: { 'WWW-Authenticate': challenge },
       };
     case 'oauth_token_invalid': {
       // The reason narrowing drives both the HTTP status (401 vs 503) and
@@ -333,7 +343,7 @@ export function outcomeToResponse(outcome: ProxyOutcome, id: JsonRpcId): McpResp
       return {
         body: { code: errCode, error: oauthReasonHuman(r) },
         status: 401,
-        headers: { 'WWW-Authenticate': WWW_AUTHENTICATE_VALUE },
+        headers: { 'WWW-Authenticate': challenge },
       };
     }
     case 'tool_disabled':
@@ -632,7 +642,11 @@ export async function handleMcpRequest(
 
       const auth = readBearer(req);
       const outcome = await proxyToolCall(toolName, args, auth, requestId, env, fetchImpl);
-      const { body: respBody, status, headers: respHeaders } = outcomeToResponse(outcome, envelope.id);
+      const { body: respBody, status, headers: respHeaders } = outcomeToResponse(
+        outcome,
+        envelope.id,
+        buildChallenge(env, new URL(req.url).pathname),
+      );
       const { upstreamStatus, errorDetail } = outcomeLogFields(outcome);
       return {
         body: respBody,

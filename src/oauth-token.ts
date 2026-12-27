@@ -226,9 +226,6 @@ async function handleAuthorizationCodeGrant(
   if (typeof redirectUri !== 'string' || redirectUri.length === 0) {
     return errorResponse('invalid_request', 'redirect_uri is required', 400, 'redirect_missing');
   }
-  if (typeof resource !== 'string' || resource.length === 0) {
-    return errorResponse('invalid_request', 'resource is required (RFC 8707)', 400, 'resource_missing');
-  }
   if (typeof clientId !== 'string' || clientId.length === 0) {
     return errorResponse('invalid_request', 'client_id is required', 400, 'client_missing');
   }
@@ -252,14 +249,10 @@ async function handleAuthorizationCodeGrant(
   // stored row.resource_uri is re-checked with the STRICT
   // isCanonicalResourceUri below to keep audience binding tight at the
   // storage boundary.
-  if (!isCanonicalEquivalentResource(resource)) {
-    return errorResponse(
-      'invalid_target',
-      `resource must be the canonical URI ${CANONICAL_RESOURCE_URI}`,
-      400,
-      'resource_wrong',
-    );
-  }
+  //
+  // A missing `resource` is not an error: the code is already bound to one
+  // resource, and that one is used. Only a wrong value is refused.
+  if (namesAnotherResource(resource)) return wrongResource();
 
   const codeResult = await findCodeByHash(db, codeHash);
   if (codeResult.kind !== 'ok') return storageFault(codeResult);
@@ -379,22 +372,9 @@ async function handleRefreshTokenGrant(
   if (typeof refreshToken !== 'string' || refreshToken.length === 0) {
     return errorResponse('invalid_request', 'refresh_token is required', 400, 'refresh_missing');
   }
-  if (typeof resource !== 'string' || resource.length === 0) {
-    return errorResponse('invalid_request', 'resource is required (RFC 8707)', 400, 'resource_missing');
-  }
-  // Loose canonical-equivalence (see authorization_code grant above for the
-  // full rationale). Refresh-token grants need the same allowance because
-  // mcp-remote sends `resource=https://mcp.verityskills.com/` on the
-  // refresh request too, and rejecting here would silently boot every
-  // session the first time it tries to refresh.
-  if (!isCanonicalEquivalentResource(resource)) {
-    return errorResponse(
-      'invalid_target',
-      `resource must be the canonical URI ${CANONICAL_RESOURCE_URI}`,
-      400,
-      'resource_wrong',
-    );
-  }
+  // A missing `resource` means the one this token is bound to. See the
+  // authorization_code grant.
+  if (namesAnotherResource(resource)) return wrongResource();
   if (typeof clientId !== 'string' || clientId.length === 0) {
     return errorResponse('invalid_request', 'client_id is required', 400, 'client_missing');
   }
@@ -550,6 +530,20 @@ async function mintTokenPair(
     status: 200,
     reason: 'ok',
   };
+}
+
+/** True for a value that names another server. Missing or empty is fine. */
+function namesAnotherResource(resource: string | undefined): boolean {
+  return resource !== undefined && resource !== '' && !isCanonicalEquivalentResource(resource);
+}
+
+function wrongResource(): OauthTokenResponse {
+  return errorResponse(
+    'invalid_target',
+    `resource must be the canonical URI ${CANONICAL_RESOURCE_URI}`,
+    400,
+    'resource_wrong',
+  );
 }
 
 /** A database fault. The reply and the log carry no text from the database. */
