@@ -26,6 +26,8 @@ export const verityScan = {
       scan_window_hours: { type: 'number' },
       anomalies: { type: 'array' },
       clean: { type: 'array', items: { type: 'string' } },
+      insufficient_data: { type: 'array', items: { type: 'string' } },
+      truncated: { type: 'boolean' },
       anomaly_count: { type: 'number' },
       scanned_at: { type: 'string' },
     },
