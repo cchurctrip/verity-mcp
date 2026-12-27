@@ -33,14 +33,19 @@
 // bearer, resolves to user_id, then forwards `x-verity-user-id: <uuid>` to
 // the upstream skill routes. NEVER `x-verity-key: vto_*`.
 
-import { randomTokenSuffix, sha256Hex, verifyPkceS256 } from './oauth-crypto';
+import {
+  deriveNextRefreshToken,
+  randomTokenSuffix,
+  sha256Hex,
+  verifyPkceS256,
+} from './oauth-crypto';
 import type { OauthReason } from './oauth-log';
 import {
   CANONICAL_RESOURCE_URI,
   isCanonicalEquivalentResource,
   isCanonicalResourceUri,
 } from './oauth-canonical';
-import { noteRequestForCode } from './oauth-rate-limit';
+import { noteRepeatForRefreshToken, noteRequestForCode } from './oauth-rate-limit';
 import {
   OAUTH_MISCONFIGURED_BODY,
   buildSupabaseClient,
@@ -49,9 +54,11 @@ import {
 import {
   claimRefreshTokenForRotation,
   findCodeByHash,
+  findLiveRefreshTokens,
   findRefreshTokenByHash,
   insertAccessToken,
   insertRefreshToken,
+  isDuplicateRow,
   markCodeUsedIfUnused,
   revokeInstallationFamily,
   sqlState,
@@ -61,7 +68,16 @@ import {
 
 export interface OauthTokenEnv extends SupabaseEnv {
   MCP_OAUTH_KILL_SWITCH?: string;
+  /**
+   * Worker secret for deriveNextRefreshToken(). At least 32 characters. Used
+   * for nothing else. Missing or shorter: a repeated refresh token ends the
+   * connection, so do not deploy without it.
+   */
+  MCP_REFRESH_DERIVATION_SECRET?: string;
 }
+
+/** How long after a rotation the same refresh token may be sent again. */
+export const REFRESH_REPEAT_WINDOW_MS = 60_000;
 
 type Db = NonNullable<ReturnType<typeof buildSupabaseClient>>;
 
@@ -123,11 +139,12 @@ export async function handleOauthToken(
     );
   }
 
-  return { ...(await handleParsedRequest(params, db)), params };
+  return { ...(await handleParsedRequest(params, env, db)), params };
 }
 
 async function handleParsedRequest(
   params: Record<string, string>,
+  env: OauthTokenEnv,
   db: Db,
 ): Promise<OauthTokenResponse> {
   const clientSecret = params['client_secret'];
@@ -148,7 +165,7 @@ async function handleParsedRequest(
     return handleAuthorizationCodeGrant(params, db);
   }
   if (grantType === 'refresh_token') {
-    return handleRefreshTokenGrant(params, db);
+    return handleRefreshTokenGrant(params, db, env.MCP_REFRESH_DERIVATION_SECRET);
   }
   return errorResponse(
     'unsupported_grant_type',
@@ -352,13 +369,25 @@ async function handleAuthorizationCodeGrant(
 }
 
 /**
- * refresh_token grant. Every refresh token works once and is then replaced. A
- * second use ends the connection (RFC 6819 §5.2.2.3). An unknown token ends
- * nothing: without its row we do not know the connection.
+ * refresh_token grant.
+ *
+ * Every refresh token works once and is then replaced (rotation). A second
+ * use is the sign that somebody stole one, and ends the connection (RFC 6819
+ * §5.2.2.3).
+ *
+ * One exception, because honest clients also send a token twice (the reply
+ * got lost, or two servers of one cloud refresh together): within
+ * REFRESH_REPEAT_WINDOW_MS the repeat gets the SAME next token. It never gets
+ * a token of its own. So there is always one line of tokens, and a thief who
+ * took part in it is found when that one next token is used twice.
+ *
+ * The order of the checks is part of the protection: the address, the client,
+ * the audience and the expiry are checked before a repeat is answered.
  */
 async function handleRefreshTokenGrant(
   params: Record<string, string>,
   db: Db,
+  secret: string | undefined,
 ): Promise<OauthTokenResponse> {
   const refreshToken = params['refresh_token'];
   const resource = params['resource'];
@@ -407,46 +436,114 @@ async function handleRefreshTokenGrant(
     if (row.revoked_at !== null) return refuseReuse(db, row);
     return errorResponse('invalid_grant', 'refresh token expired', 400, 'refresh_expired');
   }
-  if (row.revoked_at !== null) return refuseReuse(db, row);
 
-  // Atomic claim-via-revoke: the UPDATE filters on revoked_at=is.null at
-  // the SQL layer, so two concurrent refresh-token grants presenting the
-  // same token can only have ONE see a 1-row update. The loser sees 0
-  // rows and returns invalid_grant; only one pair gets minted per claim.
-  // This is the refresh-side analog of markCodeUsedIfUnused.
-  //
-  // iter-5: switched from hard-DELETE to soft-revoke (UPDATE revoked_at).
-  // The hard-delete approach left replays of a redeemed token returning
-  // "not recognized" without triggering family revocation, because the row
-  // was already gone. Soft-revoke keeps the row with revoked_at set, so
-  // an attacker presenting the previously-redeemed token lands at the
-  // revoked-row branch above which fires `revokeInstallationFamily` per
-  // RFC 6819 §5.2.2.3. A periodic cleanup cron on (revoked_at, age) is a
-  // follow-up.
-  //
-  // Trade-off vs. the prior mint-then-delete ordering still applies: if
-  // mint fails AFTER the claim succeeds, the refresh is consumed and the
-  // client hits the family-revoke path on retry. RFC 6819 §5.2.2.3
-  // documents the rare false-positive boot rate; arch review RISK 6
-  // calls it <1% acceptable for v1. The atomic-claim approach is
-  // preferred because the concurrent-double-mint class is a stronger
-  // attack (single leaked token issues N pairs across N concurrent
-  // requests) than the network-drop class (single false-positive boot
-  // per drop).
+  const next = await deriveNextRefreshToken(
+    secret,
+    refreshToken,
+    row.installation_id,
+    row.created_at,
+  );
+  if (row.revoked_at !== null) return answerRepeat(db, row, next);
+
+  // Claim the token with one UPDATE that only matches an unused row. Of two
+  // requests at the same moment exactly one gets a row back. The row stays,
+  // so that a later second use is recognized.
   const claim = await claimRefreshTokenForRotation(
     db,
     refreshHash,
     new Date().toISOString(),
+    next !== null,
   );
   if (claim.kind !== 'ok') return storageFault(claim, 500);
-  if (claim.rows.length === 0) return raceLost();
+  if (claim.rows.length === 0) {
+    // Somebody else used or revoked it after our read. Read again to see
+    // which, and treat a normal rotation as the repeat it is.
+    if (next === null) return raceLost();
+    const again = await findRefreshTokenByHash(db, refreshHash);
+    if (again.kind !== 'ok') return storageFault(again);
+    const now = again.rows[0];
+    if (now === undefined || !isRepeatableRotation(now)) return raceLost();
+    return answerRepeat(db, now, next);
+  }
 
-  return mintTokenPair(db, grantOf(row));
+  return mintTokenPair(db, grantOf(row), next);
+}
+
+/**
+ * A refresh token that was used before. Either it gets the same next token
+ * again, or its connection ends.
+ */
+async function answerRepeat(
+  db: Db,
+  row: OauthRefreshTokenRow,
+  next: string | null,
+): Promise<OauthTokenResponse> {
+  if (next === null || !isRepeatableRotation(row)) return refuseReuse(db, row);
+
+  const found = await findRefreshTokenByHash(db, await sha256Hex(next));
+  if (found.kind !== 'ok') return storageFault(found);
+  const successor = found.rows[0];
+
+  if (successor !== undefined) {
+    // Used already, or not from this connection: no second answer.
+    if (successor.revoked_at !== null || !sameConnection(successor, row)) {
+      return refuseReuse(db, row);
+    }
+    if (noteRepeatForRefreshToken(row.token_hash)) return tooManyRepeats();
+    const access = await mintAccessToken(db, grantOf(row));
+    if (typeof access !== 'string') return access;
+    return tokenReply(access, next, row.scope, 'repeat_answered');
+  }
+
+  // The first try claimed the token but its next one is not stored: it
+  // failed on the way, or it is still running. Storing it here is safe,
+  // because both would store the same value. But if this connection has
+  // another live refresh token, the next one was made with another secret,
+  // and storing a second would open a second line.
+  const live = await findLiveRefreshTokens(db, row.installation_id);
+  if (live.kind !== 'ok') return storageFault(live);
+  const nextHash = await sha256Hex(next);
+  if (live.rows.some((r) => r.token_hash !== nextHash)) return refuseReuse(db, row);
+  if (noteRepeatForRefreshToken(row.token_hash)) return tooManyRepeats();
+  return mintTokenPair(db, grantOf(row), next, 'repeat_answered');
+}
+
+/** Rotated by this version, with a derived next token, a moment ago. */
+function isRepeatableRotation(row: OauthRefreshTokenRow): boolean {
+  if (row.revoked_at === null || row.last_used_at === null) return false;
+  const revokedMs = Date.parse(row.revoked_at);
+  // One stamp for both columns is the mark of a rotation. NaN never matches.
+  if (revokedMs !== Date.parse(row.last_used_at)) return false;
+  return Math.abs(Date.now() - revokedMs) <= REFRESH_REPEAT_WINDOW_MS;
+}
+
+function sameConnection(a: OauthRefreshTokenRow, b: OauthRefreshTokenRow): boolean {
+  return (
+    a.installation_id === b.installation_id &&
+    a.client_id === b.client_id &&
+    a.user_id === b.user_id
+  );
 }
 
 async function refuseReuse(db: Db, row: OauthRefreshTokenRow): Promise<OauthTokenResponse> {
   await endConnection(db, 'refresh_token_replay', row);
   return errorResponse('invalid_grant', 'refresh token revoked', 400, 'refresh_reused');
+}
+
+/**
+ * Refuses, and leaves the connection alone. No `Retry-After`: a client that
+ * waits past the 60 seconds and then sends the token again ends its own
+ * connection.
+ */
+function tooManyRepeats(): OauthTokenResponse {
+  return errorResponse(
+    // The official client library knows this word and keeps its tokens. For an
+    // unknown word it starts a new sign-in.
+    'too_many_requests',
+    'Too many requests with this refresh token. Use the newest one.',
+    429,
+    'repeat_rate_limited',
+  );
 }
 
 function raceLost(): OauthTokenResponse {
@@ -496,15 +593,19 @@ async function mintAccessToken(db: Db, grant: Grant): Promise<string | OauthToke
 
 /**
  * Stores and returns a new access token and refresh token of one connection.
+ * `derived` is the refresh token to store; null means a random one (first
+ * sign-in, or no secret).
  */
 async function mintTokenPair(
   db: Db,
   grant: Grant,
+  derived: string | null = null,
+  reason: OauthReason = 'ok',
 ): Promise<OauthTokenResponse> {
   const access = await mintAccessToken(db, grant);
   if (typeof access !== 'string') return access;
 
-  const refreshToken = randomTokenSuffix(32);
+  const refreshToken = derived ?? randomTokenSuffix(32);
   const refreshHash = await sha256Hex(refreshToken);
   const inserted = await insertRefreshToken(db, {
     token_hash: refreshHash,
@@ -518,9 +619,16 @@ async function mintTokenPair(
   if (inserted.kind !== 'ok') {
     // The access row may already exist; it is never returned, and the admin revoke's second pass removes it.
     if (isFencedInstallation(inserted)) return fencedGrant();
-    return storageFault(inserted, 500);
+    // Two requests with one refresh token store the same next token. The
+    // second insert hits the primary key: the token is there, as wanted.
+    const storedByTwin = derived !== null && isDuplicateRow(inserted);
+    if (!storedByTwin) return storageFault(inserted, 500);
+    const twin = await findRefreshTokenByHash(db, refreshHash);
+    if (twin.kind !== 'ok') return storageFault(twin);
+    if (twin.rows[0]?.revoked_at !== null) return raceLost();
+    return tokenReply(access, refreshToken, grant.scope, 'repeat_answered');
   }
-  return tokenReply(access, refreshToken, grant.scope, 'ok');
+  return tokenReply(access, refreshToken, grant.scope, reason);
 }
 
 function tokenReply(

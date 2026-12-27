@@ -39,6 +39,7 @@ import {
   type OauthDiscoveryEnv,
 } from './oauth-discovery';
 import { CANONICAL_RESOURCE_URI, isCanonicalEquivalentResource } from './oauth-canonical';
+import { hasRefreshSecret } from './oauth-crypto';
 import {
   cleanCallback,
   clientLabel,
@@ -123,6 +124,9 @@ const handler = {
           commit: env.COMMIT_SHA ?? 'unknown',
           uptime_s: Math.floor((Date.now() - bootTimeMs) / 1000),
           kill_switch_engaged: killSwitchEngaged,
+          // Is the secret for repeated refresh tokens set and long enough?
+          // Only yes or no, so the owner can check a deployment.
+          refresh_repeat_ready: hasRefreshSecret(env.MCP_REFRESH_DERIVATION_SECRET),
         },
         200,
       );

@@ -4,7 +4,8 @@
 // Phase 2 will add real tests for /mcp dispatch, auth, upstream proxying.
 
 import { describe, expect, it } from 'vitest';
-import { SELF } from 'cloudflare:test';
+import { SELF, createExecutionContext } from 'cloudflare:test';
+import worker, { type Env } from '../src/index';
 
 describe('GET /health', () => {
   // /health MUST stay reachable when MCP_KILL_SWITCH is engaged so on-call
@@ -19,6 +20,21 @@ describe('GET /health', () => {
     expect(typeof body['commit']).toBe('string');
     expect(typeof body['kill_switch_engaged']).toBe('boolean');
     expect(body['kill_switch_engaged']).toBe(false);
+  });
+
+  it.each([
+    ['test-only-secret-test-only-secret-0001', true],
+    ['short', false],
+    [undefined, false],
+  ])('says whether the refresh secret %j is usable, and never shows it', async (secret, ready) => {
+    const res = await worker.fetch!(
+      new Request('https://mcp.verityskills.com/health') as never,
+      (secret === undefined ? {} : { MCP_REFRESH_DERIVATION_SECRET: secret }) as Env,
+      createExecutionContext(),
+    );
+    const text = await res.text();
+    expect(JSON.parse(text)).toMatchObject({ refresh_repeat_ready: ready });
+    if (secret !== undefined) expect(text).not.toContain(secret);
   });
 
   it('commit defaults to "unknown" when COMMIT_SHA env var is not stamped at deploy time', async () => {

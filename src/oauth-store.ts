@@ -188,11 +188,28 @@ export async function claimRefreshTokenForRotation(
   db: SupabaseClient,
   tokenHash: string,
   revokedAtIso: string,
+  repeatable: boolean = false,
 ): Promise<SupabaseResult<OauthRefreshTokenRow>> {
   return db.update<OauthRefreshTokenRow>(
     'mcp_oauth_refresh_tokens',
     `token_hash=eq.${encodeURIComponent(tokenHash)}&revoked_at=is.null`,
-    { revoked_at: revokedAtIso },
+    // Both stamps with one time mark a rotation whose next token was derived,
+    // so a repeat can be answered. An admin revoke, a deletion for reuse and
+    // the older code set revoked_at alone, and never get a repeat.
+    repeatable
+      ? { revoked_at: revokedAtIso, last_used_at: revokedAtIso }
+      : { revoked_at: revokedAtIso },
+  );
+}
+
+/** Refresh tokens of one connection that still work. */
+export async function findLiveRefreshTokens(
+  db: SupabaseClient,
+  installationId: string,
+): Promise<SupabaseResult<OauthRefreshTokenRow>> {
+  return db.select<OauthRefreshTokenRow>(
+    'mcp_oauth_refresh_tokens',
+    `installation_id=eq.${encodeURIComponent(installationId)}&revoked_at=is.null`,
   );
 }
 
