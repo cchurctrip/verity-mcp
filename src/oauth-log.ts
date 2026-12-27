@@ -147,6 +147,9 @@ function maskText(text: string): string {
   if (!/^[A-Za-z0-9._+~-]+$/.test(text)) return '*';
   // A UUID is cut into short pieces by its dashes, so it is looked for whole.
   if (/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(text)) return '*';
+  // A random value with `-` or `_` in it (base64url, as our own codes are)
+  // would be cut into short pieces that look harmless one by one.
+  if (text.length >= 16 && /[A-Z]/.test(text) && /[0-9_-]/.test(text)) return '*';
   let out = '';
   for (const piece of text.split(/([._+~-])/)) {
     if (/^[._+~-]$/.test(piece) || piece === '') {

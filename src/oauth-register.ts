@@ -46,6 +46,8 @@
 // gains nothing besides CPU on the Worker. The Cloudflare-side L7 limits
 // + the kill switch are sufficient.
 
+import { cleanCallbacks } from './oauth-log';
+
 export interface OauthRegisterEnv {
   MCP_OAUTH_KILL_SWITCH?: string;
 }
@@ -54,6 +56,8 @@ export interface OauthRegisterResponse {
   body: Record<string, unknown>;
   status: number;
   headers?: Record<string, string>;
+  /** For the log line, already cleaned. Never sent to the client. */
+  log: { client: string; callbacks: string[]; nameMatched: boolean };
 }
 
 // Allowlisted client_ids per v1 spec. Order matters: longer / more-specific
@@ -87,6 +91,13 @@ export function resolveClientId(clientName: unknown): string {
   return DEFAULT_CLIENT_ID;
 }
 
+/** False when the client got the default id. The name itself is never logged. */
+function matchesKnownName(clientName: unknown): boolean {
+  if (typeof clientName !== 'string') return false;
+  const lower = clientName.toLowerCase();
+  return CLIENT_NAME_MAP.some(({ pattern }) => lower.includes(pattern));
+}
+
 /**
  * Top-level handler. The caller in src/index.ts wraps the returned body in
  * a Response and adds the standard CORS headers.
@@ -108,6 +119,7 @@ export async function handleOauthRegister(
       },
       status: 503,
       headers: { 'Retry-After': '60' },
+      log: { client: 'none', callbacks: [], nameMatched: false },
     };
   }
 
@@ -154,5 +166,10 @@ export async function handleOauthRegister(
         : {}),
     },
     status: 201,
+    log: {
+      client: clientId,
+      callbacks: cleanCallbacks(body['redirect_uris']),
+      nameMatched: matchesKnownName(body['client_name']),
+    },
   };
 }

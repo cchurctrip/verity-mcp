@@ -39,11 +39,20 @@ import {
   type OauthDiscoveryEnv,
 } from './oauth-discovery';
 import { CANONICAL_RESOURCE_URI, isCanonicalEquivalentResource } from './oauth-canonical';
+import {
+  cleanCallback,
+  clientLabel,
+  logOauthEvent,
+  resourceForm,
+  type OauthLogFields,
+  type ScopeForm,
+} from './oauth-log';
 import { handleOauthRegister, type OauthRegisterEnv } from './oauth-register';
 import { handleOauthToken, type OauthTokenEnv } from './oauth-token';
 import {
   buildLogLine,
   buildSentryConfig,
+  generateRequestId,
   logRequest,
   type ObservabilityEnv,
 } from './observability';
@@ -208,7 +217,25 @@ const handler = {
     // generic 503 instead of a clean Retry-After signal at the entry
     // point.
     if (req.method === 'GET' && url.pathname === '/authorize') {
+      const startedAt = Date.now();
+      const sent = url.searchParams;
+      const logSignInStart = (outcome: Pick<OauthLogFields, 'result' | 'reason' | 'status'>): void =>
+        logOauthEvent({
+          event: 'authorize',
+          request_id: generateRequestId(),
+          ...outcome,
+          client: clientLabel(sent.get('client_id')),
+          callbacks: [cleanCallback(sent.get('redirect_uri'))],
+          latency_ms: Date.now() - startedAt,
+          resource: resourceForm(
+            sent.get('resource'),
+            isCanonicalEquivalentResource(sent.get('resource')),
+          ),
+          scope: scopeForm(sent.get('scope')),
+          state_sent: Boolean(sent.get('state')),
+        });
       if (env.MCP_OAUTH_KILL_SWITCH === 'on') {
+        logSignInStart({ result: 'fault', reason: 'killed', status: 503 });
         // RFC 6749 §5.2 error code. Matches the shape /oauth/token returns
         // on the same switch so callers see one consistent error vocabulary.
         return jsonResponse(
@@ -265,6 +292,7 @@ const handler = {
       if (requestedResource !== null && isCanonicalEquivalentResource(requestedResource)) {
         consentUrl.searchParams.set('resource', CANONICAL_RESOURCE_URI);
       }
+      logSignInStart({ result: 'ok', reason: 'sent_to_sign_in', status: 302 });
       return Response.redirect(consentUrl.toString(), 302);
     }
 
@@ -276,7 +304,20 @@ const handler = {
     // parity with /oauth/token. See src/oauth-register.ts for the
     // security argument.
     if (req.method === 'POST' && url.pathname === '/oauth/register') {
+      const startedAt = Date.now();
       const registerResult = await handleOauthRegister(req, env);
+      const registered = registerResult.status === 201;
+      logOauthEvent({
+        event: 'register',
+        request_id: generateRequestId(),
+        result: registered ? 'ok' : 'fault',
+        reason: registered ? 'ok' : 'killed',
+        client: registerResult.log.client,
+        callbacks: registerResult.log.callbacks,
+        name_matched: registerResult.log.nameMatched,
+        latency_ms: Date.now() - startedAt,
+        status: registerResult.status,
+      });
       return jsonResponse(registerResult.body, registerResult.status, registerResult.headers);
     }
 
@@ -286,7 +327,22 @@ const handler = {
     // secret) returns 503 with the oauth_misconfigured sentinel so operators
     // can see the misconfiguration in the smoke cron.
     if (req.method === 'POST' && url.pathname === '/oauth/token') {
+      const startedAt = Date.now();
       const tokenResult = await handleOauthToken(req, env);
+      const p = tokenResult.params ?? {};
+      const grant = p['grant_type'];
+      logOauthEvent({
+        event: 'token',
+        request_id: generateRequestId(),
+        result: tokenResult.status < 400 ? 'ok' : tokenResult.status < 500 ? 'refused' : 'fault',
+        reason: tokenResult.reason,
+        client: clientLabel(p['client_id']),
+        callbacks: p['redirect_uri'] === undefined ? [] : [cleanCallback(p['redirect_uri'])],
+        grant: grant === 'authorization_code' || grant === 'refresh_token' ? grant : 'other',
+        resource: resourceForm(p['resource'], isCanonicalEquivalentResource(p['resource'])),
+        latency_ms: Date.now() - startedAt,
+        status: tokenResult.status,
+      });
       return jsonResponse(tokenResult.body, tokenResult.status, tokenResult.headers);
     }
 
@@ -537,6 +593,15 @@ const handler = {
 // is structurally compatible with the SDK's `(env: Env) =>
 // CloudflareOptions | undefined` shape (Env extends ObservabilityEnv).
 export default Sentry.withSentry<Env>(buildSentryConfig, handler);
+
+/** Compares scopes as a set: order and repetition do not matter. */
+function scopeForm(raw: string | null): ScopeForm {
+  const scopes = new Set((raw ?? '').split(' ').filter((s) => s !== ''));
+  if (scopes.size === 0) return 'missing';
+  if (!scopes.has('mcp:invoke')) return 'other';
+  if (scopes.size === 1) return 'invoke';
+  return scopes.size === 2 && scopes.has('offline_access') ? 'invoke_offline' : 'other';
+}
 
 function jsonResponse(
   body: unknown,

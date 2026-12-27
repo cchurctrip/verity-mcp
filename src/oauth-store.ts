@@ -196,6 +196,13 @@ export async function claimRefreshTokenForRotation(
   );
 }
 
+/** What each step of a deletion answered. No database text: these go into a log line. */
+export type RevokeStep = 'ok' | 'network' | `http_${number}`;
+export interface RevokeOutcome {
+  access: RevokeStep;
+  refresh: RevokeStep;
+}
+
 /**
  * Family revocation: mark every access + refresh token row sharing an
  * `installation_id` as revoked. Triggered on (a) refresh-token replay (the
@@ -208,44 +215,27 @@ export async function claimRefreshTokenForRotation(
  *   - Refresh tokens have `revoked_at`; we set it to the current ISO so the
  *     admin UI can audit the revocation later.
  *
- * Returns the count of affected rows for each table. Callers log this for
- * incident-response visibility.
+ * A failed step never stops the next one. The caller logs what each step
+ * answered.
  */
 export async function revokeInstallationFamily(
   db: SupabaseClient,
   installationId: string,
   revokedAtIso: string,
-): Promise<{ accessTokensDeleted: number; refreshTokensRevoked: number; lastError?: string }> {
+): Promise<RevokeOutcome> {
   const filter = `installation_id=eq.${encodeURIComponent(installationId)}`;
 
-  const accessDel = await db.remove<OauthTokenRow>('mcp_oauth_tokens', filter);
-  const refreshUpd = await db.update<OauthRefreshTokenRow>(
+  const access = await db.remove<OauthTokenRow>('mcp_oauth_tokens', filter);
+  const refresh = await db.update<OauthRefreshTokenRow>(
     'mcp_oauth_refresh_tokens',
     `${filter}&revoked_at=is.null`,
     { revoked_at: revokedAtIso },
   );
 
-  let lastError: string | undefined;
-  let accessTokensDeleted = 0;
-  let refreshTokensRevoked = 0;
+  return { access: step(access), refresh: step(refresh) };
+}
 
-  if (accessDel.kind === 'ok') {
-    accessTokensDeleted = accessDel.rows.length;
-  } else if (accessDel.kind === 'http_error') {
-    lastError = `access_tokens_delete: ${accessDel.status} ${accessDel.body.slice(0, 100)}`;
-  } else {
-    lastError = `access_tokens_delete: ${accessDel.cause}`;
-  }
-
-  if (refreshUpd.kind === 'ok') {
-    refreshTokensRevoked = refreshUpd.rows.length;
-  } else if (refreshUpd.kind === 'http_error') {
-    lastError = `refresh_tokens_update: ${refreshUpd.status} ${refreshUpd.body.slice(0, 100)}`;
-  } else {
-    lastError = `refresh_tokens_update: ${refreshUpd.cause}`;
-  }
-
-  return lastError === undefined
-    ? { accessTokensDeleted, refreshTokensRevoked }
-    : { accessTokensDeleted, refreshTokensRevoked, lastError };
+function step(result: SupabaseResult<unknown>): RevokeStep {
+  if (result.kind === 'ok') return 'ok';
+  return result.kind === 'http_error' ? `http_${result.status}` : 'network';
 }
