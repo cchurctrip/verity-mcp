@@ -350,6 +350,7 @@ const handler = {
         callbacks: p['redirect_uri'] === undefined ? [] : [cleanCallback(p['redirect_uri'])],
         grant: grant === 'authorization_code' || grant === 'refresh_token' ? grant : 'other',
         resource: resourceForm(p['resource'], isCanonicalEquivalentResource(p['resource'])),
+        ...(tokenResult.connection !== undefined ? { connection: tokenResult.connection } : {}),
         latency_ms: Date.now() - startedAt,
         status: tokenResult.status,
       });

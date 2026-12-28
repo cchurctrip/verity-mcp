@@ -235,14 +235,14 @@ First check deployment 1. Stop if this does not print `true`:
 curl -s https://mcp.verityskills.com/health | jq .refresh_repeat_ready
 ```
 
-Merge two pull requests: "check tokens on every method", and the one that adds `MCP_DISCOVERY_STAGE = "2"` to `wrangler.toml`. Do "Before each deployment" again: the way back is now deployment 1. Then:
+Merge three pull requests, in this order: "a late repeat of a refresh token no longer ends the connection", "check tokens on every method", and the one that adds `MCP_DISCOVERY_STAGE = "2"` to `wrangler.toml`. Do "Before each deployment" again: the way back is now deployment 1. Then:
 
 ```bash
 npm run deploy
 curl -s https://mcp.verityskills.com/.well-known/oauth-protected-resource/mcp   # "resource" ends in /mcp
 ```
 
-In the first days, look for two reasons in the log: `repeat_next_used` (a late request; the connection stays) and `refresh_reused` (the connection ended). A few of the first are normal. The first followed by the second more than a minute later, for one client, can be a stolen token.
+In the first days, look for two reasons in the log: `repeat_next_used` (a late request; the connection stays) and `refresh_reused` (the connection ended). A few of the first are normal. The first followed by the second more than a minute later, with the same `connection`, can be a stolen token. `connection` is a short hash; it stands for one connection and is not its id.
 
 ### The way back
 

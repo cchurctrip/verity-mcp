@@ -9,8 +9,11 @@
 // `error_description` or any text from the database. Two rules enforce that:
 //
 //   1. Every field is either a value from a closed list in this file, a
-//      boolean, a number, or a callback that went through cleanCallback().
+//      boolean, a number, a callback that went through cleanCallback(), or
+//      the short hash from connectionMark().
 //   2. Reasons are the OauthReason type. There is no free-text field.
+
+import { sha256Hex } from './oauth-crypto';
 
 export const OAUTH_REASONS = [
   'ok',
@@ -68,6 +71,16 @@ export interface OauthLogFields {
   state_sent?: boolean;
   /** register only: did the client's name match our list, or did it get the default? */
   name_matched?: boolean;
+  /** connectionMark(); only on `repeat_next_used` and `refresh_reused`. */
+  connection?: string;
+}
+
+/**
+ * Tells two lines of one connection apart from lines of others, without its
+ * id: the first 12 hex characters of the SHA-256 of the installation id.
+ */
+export async function connectionMark(installationId: string): Promise<string> {
+  return (await sha256Hex(installationId)).slice(0, 12);
 }
 
 const KNOWN_CLIENTS: ReadonlySet<string> = new Set([
