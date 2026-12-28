@@ -24,6 +24,11 @@ name = "verity-mcp"
 pattern = "mcp.verityskills.com"
 custom_domain = true
 
+# Publishes the /mcp address and the offline_access scope (see the end of this
+# file). Never go back to a version older than the one that accepts them.
+[env.production.vars]
+MCP_DISCOVERY_STAGE = "2"
+
 # Preview environment uses the default <worker>.<account>.workers.dev URL.
 # Used during Phase 3 for smoke-testing before DNS flip.
 [env.preview]
@@ -79,10 +84,8 @@ enabled = true
 #                                  secret here.
 #
 # MCP_DISCOVERY_STAGE is not a secret. "2" publishes the /mcp address and the
-# offline_access scope. Turn it on in a deployment of its own, by adding:
-#
-#   [env.production.vars]
-#   MCP_DISCOVERY_STAGE = "2"
+# offline_access scope. Production has it, under [env.production.vars] above.
+# Any other value, or none (preview, local), publishes the short address only.
 #
 # None of the secrets are set here; they live as Wrangler secrets per env.
 # Section kept as documentation only so a future reviewer can grep "OAuth"
