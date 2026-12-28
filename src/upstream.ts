@@ -365,8 +365,8 @@ export async function proxyToolCall(
   // is needed here: the header-build path is uniform.
   const headers =
     resolvedOauthUserId !== null
-      ? // SAFETY: the WORKER_SHARED_SECRET check at the top of the
-        // OAuth branch already returned oauth_misconfigured if the env
+      ? // SAFETY: the WORKER_SHARED_SECRET check in checkOauthToken
+        // already returned oauth_misconfigured if the env
         // var was missing or empty. By construction, resolvedOauthUserId
         // is only non-null after that check passed, so the non-null
         // assertion here is sound. Pinned by the upstream.test.ts case
