@@ -197,7 +197,7 @@ The result is not cached, so an ended connection is refused on its next request.
 
 ### Published names (`MCP_DISCOVERY_STAGE`)
 
-Clients keep what they read in the metadata and send it back later. So the Worker first accepts a new value and publishes it in a later deployment. From stage `2` on, do not go back to a version that does not accept `https://mcp.verityskills.com/mcp`: it would refuse those clients at every refresh.
+Clients keep what they read in the metadata and send it back later. So the Worker first accepts a new value and publishes it in a later deployment. Production is at stage `2`; preview and local runs are not. From stage `2` on, do not go back to a version that does not accept `https://mcp.verityskills.com/mcp`: it would refuse those clients at every refresh.
 
 ### Kill switches
 
