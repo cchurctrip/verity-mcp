@@ -9,8 +9,11 @@
 // `error_description` or any text from the database. Two rules enforce that:
 //
 //   1. Every field is either a value from a closed list in this file, a
-//      boolean, a number, or a callback that went through cleanCallback().
+//      boolean, a number, a callback that went through cleanCallback(), or
+//      the short hash from connectionMark().
 //   2. Reasons are the OauthReason type. There is no free-text field.
+
+import { sha256Hex } from './oauth-crypto';
 
 export const OAUTH_REASONS = [
   'ok',
@@ -42,6 +45,7 @@ export const OAUTH_REASONS = [
   'refresh_reused',
   'refresh_race_lost',
   'repeat_rate_limited',
+  'repeat_next_used',
   'connection_revoked',
   'db_unreachable',
   'db_error',
@@ -67,6 +71,16 @@ export interface OauthLogFields {
   state_sent?: boolean;
   /** register only: did the client's name match our list, or did it get the default? */
   name_matched?: boolean;
+  /** connectionMark(); only on `repeat_next_used` and `refresh_reused`. */
+  connection?: string;
+}
+
+/**
+ * Tells two lines of one connection apart from lines of others, without its
+ * id: the first 12 hex characters of the SHA-256 of the installation id.
+ */
+export async function connectionMark(installationId: string): Promise<string> {
+  return (await sha256Hex(installationId)).slice(0, 12);
 }
 
 const KNOWN_CLIENTS: ReadonlySet<string> = new Set([
@@ -181,7 +195,8 @@ export function resourceForm(raw: string | null | undefined, accepted: boolean):
 // Registration and sign-in start need no secret, so anybody can call them as
 // often as they like. The budget keeps a flood from burying the lines that
 // matter. Each event has its own, so a flood of registrations cannot hide a
-// token request. A reused token is always logged.
+// token request. A reused token is always logged, and so is a late repeat that
+// did not end its connection: it may be a thief.
 const LINES_PER_MINUTE: Record<OauthEvent, number> = { register: 60, authorize: 60, token: 300 };
 const windows = new Map<OauthEvent, { startMs: number; lines: number; suppressed: number }>();
 
@@ -193,7 +208,10 @@ export function logOauthEvent(fields: OauthLogFields, nowMs: number = Date.now()
     w = { startMs: nowMs, lines: 0, suppressed: 0 };
     windows.set(fields.event, w);
   }
-  const always = fields.reason === 'refresh_reused' || fields.reason === 'code_reused';
+  const always =
+    fields.reason === 'refresh_reused' ||
+    fields.reason === 'code_reused' ||
+    fields.reason === 'repeat_next_used';
   if (!always && w.lines >= LINES_PER_MINUTE[fields.event]) {
     w.suppressed += 1;
     return;

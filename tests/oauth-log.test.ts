@@ -139,7 +139,9 @@ describe('logOauthEvent', () => {
     for (let i = 0; i < 400; i++) logOauthEvent({ ...line, event: 'token' }, 1_000);
     logOauthEvent({ ...line, event: 'token', reason: 'refresh_reused' }, 1_000);
     expect(out.at(-1)).toMatchObject({ reason: 'refresh_reused' });
-    expect(out).toHaveLength(301);
+    logOauthEvent({ ...line, event: 'token', reason: 'repeat_next_used' }, 1_000);
+    expect(out.at(-1)).toMatchObject({ reason: 'repeat_next_used' });
+    expect(out).toHaveLength(302);
   });
 
   it('reasons are short words, no sentences', () => {

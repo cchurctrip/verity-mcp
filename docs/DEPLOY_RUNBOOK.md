@@ -194,7 +194,7 @@ Fully quit Claude Desktop (Cmd-Q), relaunch. Open a new conversation, ask: "Use 
 
 The first makes the Worker accept more and answer repeated refresh tokens. The second publishes the new address and checks sign-in tokens on every request. Leave at least a day between them.
 
-The order protects connections. A 401 on every request makes a client refresh several times at once, and only a Worker with a working `MCP_REFRESH_DERIVATION_SECRET` survives that. So the pull request "check tokens on every method" is merged only after deployment 1 is live and `/health` shows `refresh_repeat_ready: true`.
+The order protects connections. A 401 on every request makes a client refresh several times at once, and only a Worker with a working `MCP_REFRESH_DERIVATION_SECRET` survives that. It answers a repeat with the same next token, or, if that one was used too, with 429 and without ending the connection. So the pull request "check tokens on every method" is merged only after deployment 1 is live and `/health` shows `refresh_repeat_ready: true`.
 
 ### Before each deployment
 
@@ -235,12 +235,14 @@ First check deployment 1. Stop if this does not print `true`:
 curl -s https://mcp.verityskills.com/health | jq .refresh_repeat_ready
 ```
 
-Merge two pull requests: "check tokens on every method", and the one that adds `MCP_DISCOVERY_STAGE = "2"` to `wrangler.toml`. Do "Before each deployment" again: the way back is now deployment 1. Then:
+Merge three pull requests, in this order: "a late repeat of a refresh token no longer ends the connection", "check tokens on every method", and the one that adds `MCP_DISCOVERY_STAGE = "2"` to `wrangler.toml`. Do "Before each deployment" again: the way back is now deployment 1. Then:
 
 ```bash
 npm run deploy
 curl -s https://mcp.verityskills.com/.well-known/oauth-protected-resource/mcp   # "resource" ends in /mcp
 ```
+
+In the first days, look for two reasons in the log: `repeat_next_used` (a late request; the connection stays) and `refresh_reused` (the connection ended). A few of the first are normal. The first followed by the second more than a minute later, with the same `connection`, can be a stolen token. `connection` is a short hash; it stands for one connection and is not its id.
 
 ### The way back
 

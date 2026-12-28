@@ -53,6 +53,7 @@ export interface Reply {
   access: string;
   refresh: string;
   body: Record<string, unknown>;
+  headers: Record<string, string>;
 }
 
 export async function token(fields: Record<string, string>): Promise<Reply> {
@@ -71,6 +72,7 @@ export async function token(fields: Record<string, string>): Promise<Reply> {
     access: String(res.body['access_token']),
     refresh: String(res.body['refresh_token']),
     body: res.body,
+    headers: res.headers ?? {},
   };
 }
 export const refresh = (value: string, over: Record<string, string> = {}): Promise<Reply> =>

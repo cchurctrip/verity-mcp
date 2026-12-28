@@ -30,6 +30,12 @@ export interface SupabaseEnv {
 }
 
 /**
+ * How long a read may take, body included. Writes have no limit: one that was
+ * cut off may still have happened, and the caller would not know.
+ */
+export const DB_READ_TIMEOUT_MS = 5_000;
+
+/**
  * Result kind for every helper in this module. Callers exhaustively switch
  * on `kind` so a future variant becomes a compile error rather than a silent
  * branch fall-through.
@@ -44,6 +50,10 @@ export interface SupabaseClient {
    * SELECT all rows matching the given filters. `filters` is appended as
    * PostgREST query params (e.g. `id=eq.123&used_at=is.null`). `select` is
    * a comma-separated column list; defaults to '*'.
+   *
+   * No match is an empty list. Any answer that is not a list of rows, and no
+   * answer within DB_READ_TIMEOUT_MS, is a `network_error`: read as "no such
+   * token", it would sign people out.
    */
   select<T>(
     table: string,
@@ -136,12 +146,15 @@ export function buildSupabaseClient(
     let parsed: unknown;
     try {
       const txt = await resp.text();
-      parsed = txt.length === 0 ? [] : JSON.parse(txt);
+      parsed = txt.length === 0 && init.method !== 'GET' ? [] : JSON.parse(txt);
     } catch (err) {
       return {
         kind: 'network_error',
         cause: `response body parse failure: ${err instanceof Error ? err.message : String(err)}`,
       };
+    }
+    if (init.method === 'GET' && !isListOfRows(parsed)) {
+      return { kind: 'network_error', cause: 'the answer to a read is not a list of rows' };
     }
     return { kind: 'ok', rows: Array.isArray(parsed) ? parsed : [parsed] };
   }
@@ -154,7 +167,12 @@ export function buildSupabaseClient(
     ): Promise<SupabaseResult<T>> {
       const qs = filters.length > 0 ? `&${filters}` : '';
       const path = `/rest/v1/${table}?select=${encodeURIComponent(select)}${qs}`;
-      return doFetch(path, { method: 'GET', headers: baseHeaders }) as Promise<SupabaseResult<T>>;
+      const result = await doFetch(path, {
+        method: 'GET',
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(DB_READ_TIMEOUT_MS),
+      });
+      return result as SupabaseResult<T>;
     },
 
     async insert<T>(table: string, row: Record<string, unknown>): Promise<SupabaseResult<T>> {
@@ -186,4 +204,8 @@ export function buildSupabaseClient(
       }) as Promise<SupabaseResult<T>>;
     },
   };
+}
+
+function isListOfRows(value: unknown): boolean {
+  return Array.isArray(value) && value.every((row) => typeof row === 'object' && row !== null);
 }
