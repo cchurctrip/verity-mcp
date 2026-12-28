@@ -420,7 +420,7 @@ describe('outcomeToResponse', () => {
       status: 401,
       headers: {
         'WWW-Authenticate':
-          'Bearer realm="mcp.verityskills.com", resource_metadata="https://mcp.verityskills.com/.well-known/oauth-protected-resource"',
+          'Bearer realm="mcp.verityskills.com", error="invalid_token", resource_metadata="https://mcp.verityskills.com/.well-known/oauth-protected-resource"',
       },
     });
   });

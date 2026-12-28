@@ -51,7 +51,13 @@
 import { readBearer } from './auth';
 import { generateRequestId, type OutcomeKind } from './observability';
 import { resourceMetadataUrl, type OauthDiscoveryEnv } from './oauth-discovery';
-import { proxyToolCall, type ProxyEnv, type ProxyOutcome } from './upstream';
+import {
+  checkOauthToken,
+  proxyToolCall,
+  type OauthCaller,
+  type ProxyEnv,
+  type ProxyOutcome,
+} from './upstream';
 import { TOOLS, type Tool } from './tools';
 
 export type McpEnv = ProxyEnv & OauthDiscoveryEnv;
@@ -72,9 +78,20 @@ export const SERVER_INFO = { name: 'verity-mcp', version: '1.0.0' } as const;
 export const WWW_AUTHENTICATE_VALUE =
   'Bearer realm="mcp.verityskills.com", resource_metadata="https://mcp.verityskills.com/.well-known/oauth-protected-resource"';
 
-/** The WWW-Authenticate value of a 401, for the address that was called. */
-export function buildChallenge(env: OauthDiscoveryEnv, calledPath: string): string {
-  return `Bearer realm="mcp.verityskills.com", resource_metadata="${resourceMetadataUrl(env, calledPath)}"`;
+/**
+ * The WWW-Authenticate value of a 401.
+ *
+ * `error="invalid_token"` tells the client that the token it sent is dead, so
+ * it refreshes or signs in again. It is only true if a token was sent: on the
+ * first 401, before any sign-in, RFC 6750 §3.1 leaves the error out.
+ */
+export function buildChallenge(
+  env: OauthDiscoveryEnv,
+  calledPath: string,
+  tokenWasSent: boolean,
+): string {
+  const error = tokenWasSent ? ', error="invalid_token"' : '';
+  return `Bearer realm="mcp.verityskills.com"${error}, resource_metadata="${resourceMetadataUrl(env, calledPath)}"`;
 }
 
 // JSON-RPC 2.0 id is `string | number | null` per spec § 4. Requests without
@@ -208,10 +225,16 @@ export interface McpResponse {
 // For upstream non-2xx forwards (401/402/403) set isError: true so MCP
 // clients render the failure to the user rather than treat the error
 // body as a successful tool result.
+//
+// `challenges` holds the two WWW-Authenticate values for the address that was
+// called: `plain` where the token was not judged here, `deadToken` where it was.
 export function outcomeToResponse(
   outcome: ProxyOutcome,
   id: JsonRpcId,
-  challenge: string = WWW_AUTHENTICATE_VALUE,
+  challenges: { plain: string; deadToken: string } = {
+    plain: WWW_AUTHENTICATE_VALUE,
+    deadToken: buildChallenge({}, '/mcp', true),
+  },
 ): McpResponse {
   switch (outcome.kind) {
     case 'forward': {
@@ -264,7 +287,7 @@ export function outcomeToResponse(
       // from there.
       const headers =
         outcome.status === 401
-          ? { 'WWW-Authenticate': challenge }
+          ? { 'WWW-Authenticate': challenges.plain }
           : undefined;
       // MCP 2025-06-18: when a tool advertises an outputSchema in tools/list,
       // strict clients (mcp-remote 0.1.37, Cursor 1.x, Claude Desktop SDK)
@@ -321,7 +344,7 @@ export function outcomeToResponse(
           get_started: 'https://verityskills.com/signup',
         },
         status: 401,
-        headers: { 'WWW-Authenticate': challenge },
+        headers: { 'WWW-Authenticate': challenges.deadToken },
       };
     case 'oauth_token_invalid': {
       // The reason narrowing drives both the HTTP status (401 vs 503) and
@@ -343,7 +366,7 @@ export function outcomeToResponse(
       return {
         body: { code: errCode, error: oauthReasonHuman(r) },
         status: 401,
-        headers: { 'WWW-Authenticate': challenge },
+        headers: { 'WWW-Authenticate': challenges.deadToken },
       };
     }
     case 'tool_disabled':
@@ -509,6 +532,42 @@ export async function handleMcpRequest(
   fetchImpl: typeof fetch = fetch,
 ): Promise<HandleMcpResult> {
   const requestId = generateRequestId();
+  const auth = readBearer(req);
+  const calledPath = new URL(req.url).pathname;
+  const challenges = {
+    plain: buildChallenge(env, calledPath, false),
+    // Another scheme (`Basic ...`) is not a token of ours, so no `error`.
+    deadToken: buildChallenge(
+      env,
+      calledPath,
+      /^bearer\s+\S/i.test(req.headers.get('authorization') ?? ''),
+    ),
+  };
+
+  // Who is calling, before anything else and for every method. A dead token
+  // that still gets 200 on `initialize` and `tools/list` makes an assistant
+  // show "connected" when no call can work.
+  //
+  // Checked here: malformed headers and vto_* tokens. A vtk_* key cannot be
+  // checked without asking Verity, so it is judged on the first tool call.
+  // An absent header is the entry layer's decision (POST /mcp answers 401).
+  let caller: OauthCaller | undefined;
+  if (auth.kind === 'invalid' || auth.kind === 'valid_oauth_token') {
+    const checked =
+      auth.kind === 'invalid'
+        ? ({ kind: 'bearer_invalid' } as const)
+        : await checkOauthToken(auth.token, env, fetchImpl);
+    if (checked.kind !== 'oauth_caller') {
+      return {
+        ...outcomeToResponse(checked, null, challenges),
+        requestId,
+        tool: null,
+        outcomeKind: checked.kind,
+        ...outcomeLogFields(checked),
+      };
+    }
+    caller = checked;
+  }
 
   let body: unknown;
   try {
@@ -640,13 +699,8 @@ export async function handleMcpRequest(
       }
       const args = rawArgs ?? {};
 
-      const auth = readBearer(req);
-      const outcome = await proxyToolCall(toolName, args, auth, requestId, env, fetchImpl);
-      const { body: respBody, status, headers: respHeaders } = outcomeToResponse(
-        outcome,
-        envelope.id,
-        buildChallenge(env, new URL(req.url).pathname),
-      );
+      const outcome = await proxyToolCall(toolName, args, auth, requestId, env, fetchImpl, caller);
+      const { body: respBody, status, headers: respHeaders } = outcomeToResponse(outcome, envelope.id, challenges);
       const { upstreamStatus, errorDetail } = outcomeLogFields(outcome);
       return {
         body: respBody,

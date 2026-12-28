@@ -243,7 +243,8 @@ export type ProxyOutcome =
   //   'unknown_token'                token hash not found in mcp_oauth_tokens
   //   'expired'                      stored expires_at <= now
   //   'audience_mismatch'            stored aud_uri !== CANONICAL_RESOURCE_URI
-  //   'db_unreachable'               Supabase HTTP error or network failure
+  //   'db_unreachable'               Supabase HTTP error, network failure, no
+  //                                  answer in time, or an answer without rows
   //   'oauth_misconfigured'          SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing
   //   'oauth_killed'                 MCP_OAUTH_KILL_SWITCH === 'on'
   | {
@@ -257,6 +258,60 @@ export type ProxyOutcome =
         | 'oauth_killed';
     };
 
+/** The result of a successful token check. */
+export interface OauthCaller {
+  kind: 'oauth_caller';
+  userId: string;
+}
+
+export type OauthTokenRefusal = Extract<ProxyOutcome, { kind: 'oauth_token_invalid' }>;
+
+/**
+ * Checks a vto_* access token: known, not expired, issued for this server.
+ *
+ * A dead token and a fault on our side are different answers. Only the first
+ * may become a 401, because a 401 makes a client throw its sign-in away. If
+ * the database does not answer, the client must keep the token and retry.
+ *
+ * WORKER_SHARED_SECRET is checked here too: without it no call can go
+ * upstream, and the token itself is not at fault.
+ */
+export async function checkOauthToken(
+  token: string,
+  env: ProxyEnv,
+  fetchImpl: typeof fetch = fetch,
+): Promise<OauthCaller | OauthTokenRefusal> {
+  if (env.MCP_OAUTH_KILL_SWITCH === 'on') {
+    return { kind: 'oauth_token_invalid', reason: 'oauth_killed' };
+  }
+  const db = buildSupabaseClient(env, fetchImpl);
+  if (db === null || !env.WORKER_SHARED_SECRET) {
+    return { kind: 'oauth_token_invalid', reason: 'oauth_misconfigured' };
+  }
+  const lookup = await findAccessTokenByHash(db, await sha256Hex(token));
+  if (lookup.kind !== 'ok') {
+    return { kind: 'oauth_token_invalid', reason: 'db_unreachable' };
+  }
+  const row = lookup.rows[0];
+  if (row === undefined) {
+    return { kind: 'oauth_token_invalid', reason: 'unknown_token' };
+  }
+  // Every stored row has these. Without them the answer is broken, not the token.
+  if (![row.expires_at, row.aud_uri, row.user_id].every((v) => typeof v === 'string' && v !== '')) {
+    return { kind: 'oauth_token_invalid', reason: 'db_unreachable' };
+  }
+  // Written so that an unreadable date counts as expired.
+  if (!(Date.parse(row.expires_at) > Date.now())) {
+    return { kind: 'oauth_token_invalid', reason: 'expired' };
+  }
+  // The comparator accepts differences in case and default port, and rejects
+  // path, query, fragment, host and scheme (RFC 8707 audience binding).
+  if (!isCanonicalResourceUri(row.aud_uri)) {
+    return { kind: 'oauth_token_invalid', reason: 'audience_mismatch' };
+  }
+  return { kind: 'oauth_caller', userId: row.user_id };
+}
+
 export async function proxyToolCall(
   toolName: string,
   params: unknown,
@@ -264,6 +319,7 @@ export async function proxyToolCall(
   requestId: string,
   env: ProxyEnv,
   fetchImpl: typeof fetch = fetch,
+  checkedCaller?: OauthCaller,
 ): Promise<ProxyOutcome> {
   // Reject unknown tools first so the kill-switch surface only reflects
   // the advertised names. Otherwise an attacker probing arbitrary names
@@ -288,55 +344,16 @@ export async function proxyToolCall(
     return { kind: 'bearer_invalid' };
   }
 
-  // VRT-166 OAuth-token validation branch. The vto_* token MUST be hashed,
-  // looked up in mcp_oauth_tokens, expiry-checked, audience-checked
-  // (canonical: https://mcp.verityskills.com), and resolved to a user_id.
-  // The resolved user_id is then forwarded upstream via x-verity-user-id;
-  // the raw token NEVER appears in any upstream URL or header (MCP
-  // 2025-06-18 token-passthrough ban; tested via fetch interceptor).
+  // A vto_* token resolves to a user id, which is what goes upstream. The
+  // raw token never leaves the Worker (MCP token-passthrough ban; tested via
+  // fetch interceptor). handleMcpRequest has usually checked the token
+  // already and passes the result; without it, the check happens here, so no
+  // caller can skip it.
   let resolvedOauthUserId: string | null = null;
   if (auth.kind === 'valid_oauth_token') {
-    if (env.MCP_OAUTH_KILL_SWITCH === 'on') {
-      return { kind: 'oauth_token_invalid', reason: 'oauth_killed' };
-    }
-    // VRT-166: WORKER_SHARED_SECRET MUST be configured before we can
-    // forward upstream on the OAuth path. The upstream rejects
-    // x-verity-user-id without a matching x-worker-shared-secret to
-    // prevent anyone from impersonating any user by setting the header.
-    // Treat absence as a misconfiguration: 'oauth_misconfigured' is the
-    // existing fail-closed reason for the OAuth path (mirrors the
-    // SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY check below). vtk_ and
-    // anonymous callers are unaffected because they never reach this
-    // branch.
-    if (!env.WORKER_SHARED_SECRET || env.WORKER_SHARED_SECRET.length === 0) {
-      return { kind: 'oauth_token_invalid', reason: 'oauth_misconfigured' };
-    }
-    const db = buildSupabaseClient(env, fetchImpl);
-    if (db === null) {
-      return { kind: 'oauth_token_invalid', reason: 'oauth_misconfigured' };
-    }
-    const tokenHash = await sha256Hex(auth.token);
-    const lookup = await findAccessTokenByHash(db, tokenHash);
-    if (lookup.kind !== 'ok') {
-      return { kind: 'oauth_token_invalid', reason: 'db_unreachable' };
-    }
-    if (lookup.rows.length === 0) {
-      return { kind: 'oauth_token_invalid', reason: 'unknown_token' };
-    }
-    const row = lookup.rows[0]!;
-    if (new Date(row.expires_at).getTime() <= Date.now()) {
-      return { kind: 'oauth_token_invalid', reason: 'expired' };
-    }
-    // Use the canonical-form comparator instead of strict equality so a
-    // stored aud_uri that differs only on case / explicit-default-port
-    // normalization (and that the token endpoint already accepted as
-    // canonical) does not falsely reject at the resource-server check.
-    // The comparator still rejects path / query / fragment / wrong-host /
-    // wrong-scheme so audience binding remains strict per RFC 8707.
-    if (!isCanonicalResourceUri(row.aud_uri)) {
-      return { kind: 'oauth_token_invalid', reason: 'audience_mismatch' };
-    }
-    resolvedOauthUserId = row.user_id;
+    const caller = checkedCaller ?? (await checkOauthToken(auth.token, env, fetchImpl));
+    if (caller.kind !== 'oauth_caller') return caller;
+    resolvedOauthUserId = caller.userId;
   }
 
   // For an absent bearer, the spec is explicit: forward anyway without
@@ -348,8 +365,8 @@ export async function proxyToolCall(
   // is needed here: the header-build path is uniform.
   const headers =
     resolvedOauthUserId !== null
-      ? // SAFETY: the WORKER_SHARED_SECRET check at the top of the
-        // OAuth branch already returned oauth_misconfigured if the env
+      ? // SAFETY: the WORKER_SHARED_SECRET check in checkOauthToken
+        // already returned oauth_misconfigured if the env
         // var was missing or empty. By construction, resolvedOauthUserId
         // is only non-null after that check passed, so the non-null
         // assertion here is sound. Pinned by the upstream.test.ts case

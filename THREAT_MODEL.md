@@ -98,7 +98,7 @@
 
 ## OAuth 2.1 Authorization Surface (VRT-166 Phase 1)
 
-**Surface added 2026-05-22.** The Worker becomes both an OAuth resource server (validates `vto_*` access tokens at `tools/call`) and an OAuth authorization-server token endpoint (`POST /oauth/token`). The consent UI lives on the Next.js side (`verityskills.com/oauth/mcp/authorize`, Phase 2) and is reviewed in `cchurctrip/verity:THREAT_MODEL.md`. The pre-existing `vtk_*` user-API-key path stays as a parallel install option indefinitely.
+**Surface added 2026-05-22.** The Worker becomes both an OAuth resource server (validates `vto_*` access tokens on every method) and an OAuth authorization-server token endpoint (`POST /oauth/token`). The consent UI lives on the Next.js side (`verityskills.com/oauth/mcp/authorize`, Phase 2) and is reviewed in `cchurctrip/verity:THREAT_MODEL.md`. The pre-existing `vtk_*` user-API-key path stays as a parallel install option indefinitely.
 
 **Storage**: five tables on the Verity Supabase project (`mcp_oauth_clients`, `mcp_oauth_codes`, `mcp_oauth_tokens`, `mcp_oauth_refresh_tokens`, and `mcp_oauth_revoked_installations`, the block list of ended connections), all RLS-on, service-role only. The schema is owned by the parent repo.
 
@@ -119,7 +119,7 @@
 | Threat | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | Attacker tampers `code_challenge` in flight between client and authorize endpoint to substitute their own verifier. | Negligible | High | HTTPS-only on `verityskills.com` and `mcp.verityskills.com` (HSTS via Cloudflare custom-domain default). PKCE S256 verifies `base64url(sha256(code_verifier)) === stored code_challenge` at the token endpoint (`src/oauth-crypto.ts:verifyPkceS256` with constant-time compare); substitution fails. |
-| Attacker tampers `resource` parameter to bind the token to a different MCP server. | Low | High | There is one resource, and every token is bound to the constant canonical URI. A `resource` that names another server is refused with `invalid_target` (RFC 8707). A missing one means the resource stored with the code or token, so leaving it out changes nothing. The Worker re-checks `aud_uri` on every tool call. |
+| Attacker tampers `resource` parameter to bind the token to a different MCP server. | Low | High | There is one resource, and every token is bound to the constant canonical URI. A `resource` that names another server is refused with `invalid_target` (RFC 8707). A missing one means the resource stored with the code or token, so leaving it out changes nothing. The Worker re-checks `aud_uri` on every request. |
 
 ### R. Repudiation (OAuth)
 
@@ -175,11 +175,25 @@ Honest clients send one refresh token twice: a reply gets lost, or two servers o
 |---|---|---|---|
 | OAuth token issued for scope `mcp:invoke` is used to call admin endpoints. | Negligible | High | Admin endpoints (`app/api/admin/*` on the upstream) require `validateAdminAuth` (cookie-based session, not bearer); the OAuth bearer is never accepted at admin routes. Worker only forwards to `app/api/skills/*` per `TOOL_ROUTES` (`src/upstream.ts`). |
 | Trial-tier OAuth user uses the token to bypass tier limits at the skill route. | Low | Medium | Tier gating happens upstream at `app/api/skills/*` via `getEffectiveLimits()`. The Worker forwards the OAuth token's resolved `user_id` via `x-verity-user-id` header (NOT the raw OAuth token). Upstream skills look up the user and apply tier limits regardless of how the request arrived. |
-| Forwarding the OAuth token to upstream as-is (token passthrough). | N/A (banned by MCP 2025-06-18) | Critical | `src/upstream.ts:buildUpstreamHeadersForOauth` MUST NOT set `x-verity-key: vto_<token>` or include the raw token in any URL or header. Instead, the Worker validates the OAuth token at the `proxyToolCall` entry, resolves to `user_id`, and forwards `x-verity-user-id: <uuid>`. The OAuth token never leaves the Worker. Pinned by integration test (`tests/oauth-passthrough.regression.test.ts`) that asserts no `vto_*` value ever appears in any upstream-fetch URL or header. Same posture as the `vtk_*` user-key path: upstream knows the user, never sees the credential format the client used. |
+| Forwarding the OAuth token to upstream as-is (token passthrough). | N/A (banned by MCP 2025-06-18) | Critical | `src/upstream.ts:buildUpstreamHeadersForOauth` MUST NOT set `x-verity-key: vto_<token>` or include the raw token in any URL or header. Instead, the Worker validates the OAuth token before it dispatches the request (`src/upstream.ts:checkOauthToken`), resolves to `user_id`, and forwards `x-verity-user-id: <uuid>`. The OAuth token never leaves the Worker. Pinned by integration test (`tests/oauth-integration.test.ts`) that asserts no `vto_*` value ever appears in any upstream-fetch URL or header. Same posture as the `vtk_*` user-key path: upstream knows the user, never sees the credential format the client used. |
 
 ### Redirect-URI exact-match (Phase 1 boundary, Phase 2 validator)
 
 Per arch review R4: the redirect-URI exact-match logic must special-case `http://localhost:*/oauth/callback` for installed-app clients (Claude Desktop, Cursor, Gemini CLI) per RFC 8252 §7.3. The seeded sentinel `http://localhost:0/oauth/callback` in `mcp_oauth_clients.redirect_uris` is recognized by Phase 2's port-wildcard comparator at `lib/oauthMcp.ts`. Phase 1's `/oauth/token` validates `redirect_uri` strictly via equality against the stored value on the code row (`src/oauth-token.ts:handleAuthorizationCodeGrant`); the looser localhost-port-wildcard match runs at the authorize step on the Next.js side. Phase 1 documents the boundary; Phase 2 owns the validator implementation.
+
+### Which tokens are checked, and when
+
+Every `POST /mcp` and `POST /sse` with an `Authorization` header is judged before the body is read, for every method.
+
+| Sent | Answer | Why |
+|---|---|---|
+| `vto_*`: unknown, expired, or issued for another server | 401 with `error="invalid_token"` | The client refreshes or signs in again, instead of showing "connected" while no call can work. |
+| Any other malformed `Bearer` value | 401 with `error="invalid_token"` | Same. |
+| Another scheme, or no header on `/mcp` | 401 without `error` | No token of ours was sent (RFC 6750 section 3.1). |
+| `vto_*`, and the database, a setting or the off switch is the problem. Also a database that takes more than 5 seconds, or answers with anything but a list of rows | 503 with `Retry-After` | The token is not at fault. A 401 would make every client throw its sign-in away. |
+| `vtk_*` | not checked here | Only the upstream can judge it, on a tool call. Until then `initialize` and `tools/list` answer 200. They hold nothing private. |
+
+The result is not cached, so an ended connection is refused on its next request. The price is one database lookup (primary key) for each request with a `vto_*` value, also for junk ones. Before, only `tools/call` cost one.
 
 ### Published names (`MCP_DISCOVERY_STAGE`)
 

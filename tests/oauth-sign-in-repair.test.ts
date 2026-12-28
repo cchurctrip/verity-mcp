@@ -1,5 +1,5 @@
-// The Worker entry with a full environment and a stand-in database: what a
-// 401 says, what the metadata publishes in stage 1 and 2, and what goes on to the sign-in page.
+// The Worker entry with a full environment and a stand-in database: which
+// tokens are checked on which method, what a 401 says, what the metadata publishes in stage 1 and 2, and what goes on to the sign-in page.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createExecutionContext } from 'cloudflare:test';
@@ -10,17 +10,21 @@ import { FakeDb } from './support/fake-db';
 
 const HOST = 'https://mcp.verityskills.com';
 const SHORT_DOC = `${HOST}/.well-known/oauth-protected-resource`;
+const LIVE = 'vto_liveliveliveliveliveliveLIVE0001';
 const VERIFIER = 'v'.repeat(43);
 
 let db: FakeDb;
 let env: Env;
+let upstreamCalls: number;
 
-beforeEach(() => {
+beforeEach(async () => {
   db = new FakeDb();
+  upstreamCalls = 0;
   vi.spyOn(console, 'log').mockReturnValue();
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.host === 'db.test') return db.fetch(input, init);
+    upstreamCalls += 1;
     return new Response('{"status":"ok"}', { status: 200 });
   });
   env = {
@@ -28,16 +32,32 @@ beforeEach(() => {
     SUPABASE_SERVICE_ROLE_KEY: 'k',
     WORKER_SHARED_SECRET: 's',
   };
+  await access(LIVE);
 });
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
+async function access(token: string, over: Record<string, unknown> = {}): Promise<void> {
+  db.rows('mcp_oauth_tokens').push({
+    token_hash: await sha256Hex(token), client_id: 'cursor', user_id: 'u', scope: 'mcp:invoke',
+    aud_uri: CANONICAL_RESOURCE_URI, installation_id: 'i',
+    expires_at: new Date(Date.now() + 60_000).toISOString(), ...over,
+  });
+}
+
 const send = (path: string, init: RequestInit = {}): Promise<Response> =>
   Promise.resolve(worker.fetch!(new Request(HOST + path, init) as never, env, createExecutionContext()));
 
-const CALL = { method: 'tools/call', id: 1, params: { name: 'verity-score', arguments: {} } };
+const METHODS: Array<[string, unknown]> = [
+  ['initialize', { method: 'initialize', id: 1, params: {} }],
+  ['tools/list', { method: 'tools/list', id: 1 }],
+  ['tools/call', { method: 'tools/call', id: 1, params: { name: 'verity-score', arguments: {} } }],
+  ['an unknown tool', { method: 'tools/call', id: 1, params: { name: 'nope' } }],
+  ['ping', { method: 'ping', id: 1 }],
+  ['a notification', { method: 'notifications/initialized' }],
+];
 const rpc = (path: string, message: unknown, authorization?: string): Promise<Response> =>
   send(path, {
     method: 'POST',
@@ -45,10 +65,96 @@ const rpc = (path: string, message: unknown, authorization?: string): Promise<Re
     body: JSON.stringify({ jsonrpc: '2.0', ...(message as object) }),
   });
 
+describe('a dead token is refused on every method', () => {
+  beforeEach(async () => {
+    await access('vto_expired', { expires_at: new Date(Date.now() - 1).toISOString() });
+    await access('vto_unreadable', { expires_at: 'x' });
+    await access('vto_foreign', { aud_uri: 'https://other.example' });
+  });
+
+  for (const path of ['/mcp', '/sse']) {
+    for (const [name, message] of METHODS) {
+      it(`${path} ${name}`, async () => {
+        for (const bearer of ['vto_unknown', 'vto_expired', 'vto_unreadable', 'vto_foreign', 'rubbish']) {
+          const res = await rpc(path, message, `Bearer ${bearer}`);
+          expect([bearer, res.status]).toEqual([bearer, 401]);
+          expect(res.headers.get('www-authenticate')).toBe(
+            `Bearer realm="mcp.verityskills.com", error="invalid_token", resource_metadata="${SHORT_DOC}"`,
+          );
+        }
+        expect(upstreamCalls).toBe(0);
+      });
+    }
+  }
+
+  it('an unparseable body does not get around the check', async () => {
+    const res = await send('/mcp', { method: 'POST', headers: { authorization: 'Bearer vto_unknown' }, body: '{' });
+    expect(res.status).toBe(401);
+  });
+});
+
+describe('what stays a success or a fault', () => {
+  it('a live token works on every method and is read from the database once per request', async () => {
+    for (const [name, message] of METHODS.slice(0, 3)) {
+      db.calls.length = 0;
+      expect([name, (await rpc('/mcp', message, `Bearer ${LIVE}`)).status]).toEqual([name, 200]);
+      expect(db.calls).toHaveLength(1);
+    }
+    expect(upstreamCalls).toBe(1);
+  });
+
+  it('a vtk_ key cannot be checked here: list works without a database, a call goes to Verity', async () => {
+    db.calls.length = 0;
+    expect((await rpc('/mcp', METHODS[1]![1], 'Bearer vtk_whatever')).status).toBe(200);
+    expect((await rpc('/mcp', METHODS[2]![1], 'Bearer vtk_whatever')).status).toBe(200);
+    expect(db.calls).toHaveLength(0);
+    expect(upstreamCalls).toBe(1);
+  });
+
+  it.each<[string, () => void]>([
+    ['the database answers 500', () => { db.intercept = () => new Response('{}', { status: 500 }); }],
+    ['the database answers 401', () => { db.intercept = () => new Response('{}', { status: 401 }); }],
+    ['the database does not answer', () => { db.intercept = () => { throw new Error('down'); }; }],
+    ['the database answers rubbish', () => { db.intercept = () => new Response('<html>'); }],
+    ...['', '{}', '{"message":"gateway"}', 'null', '[null]', '[{}]', '[{"expires_at":"2999-01-01T00:00:00Z","aud_uri":"https://mcp.verityskills.com","user_id":""}]'].map(
+      (text): [string, () => void] => [`the database answers 200 with ${text || 'nothing'}`, () => { db.intercept = () => new Response(text); }],
+    ),
+    ['a setting is missing', () => { delete env.SUPABASE_URL; }],
+    ['the shared secret is missing', () => { delete env.WORKER_SHARED_SECRET; }],
+    ['sign-in is switched off', () => { env.MCP_OAUTH_KILL_SWITCH = 'on'; }],
+  ])('%s: 503 on every method, so nobody is signed out', async (_n, arrange) => {
+    arrange();
+    for (const [name, message] of METHODS) {
+      const res = await rpc('/mcp', message, `Bearer ${LIVE}`);
+      expect([name, res.status, res.headers.get('www-authenticate')]).toEqual([name, 503, null]);
+      expect(res.headers.get('retry-after')).toBe('60');
+    }
+  });
+
+  it('an empty list is a real answer: the token is unknown', async () => {
+    db.intercept = () => new Response('[]');
+    expect((await rpc('/mcp', METHODS[0]![1], `Bearer ${LIVE}`)).status).toBe(401);
+  });
+
+  it('another scheme is refused, and is not called a dead token', async () => {
+    const res = await rpc('/mcp', METHODS[0]![1], 'Basic abc');
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).not.toContain('error=');
+  });
+
+  it('the first 401, without a token, names no error', async () => {
+    const res = await rpc('/mcp', METHODS[0]![1]);
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).toBe(
+      `Bearer realm="mcp.verityskills.com", resource_metadata="${SHORT_DOC}"`,
+    );
+  });
+});
+
 describe('what is published', () => {
   const doc = async (path: string): Promise<Record<string, unknown>> => (await send(path)).json();
   const challengeOf = async (path: string, auth?: string): Promise<string> =>
-    (await rpc(path, CALL, auth)).headers.get('www-authenticate') ?? '';
+    (await rpc(path, METHODS[0]![1], auth)).headers.get('www-authenticate') ?? '';
 
   it.each([undefined, '1', 'on', ' 2'])('stage %j: exactly what older versions published', async (stage) => {
     if (stage !== undefined) env.MCP_DISCOVERY_STAGE = stage;

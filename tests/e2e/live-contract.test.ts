@@ -109,10 +109,19 @@ function expectHasAll(obj: Record<string, unknown> | undefined, keys: readonly s
 
 liveDescribe('live contract: 7 tools vs mcp.verityskills.com', () => {
   // 1. coordination-heat -> /api/skills/coordination-score (now auth-required).
-  it('coordination-heat returns the subject-score shape', async () => {
+  it('coordination-heat returns the subject-score shape, or says there is not enough data', async () => {
     const { status, upstream, isError } = await callTool('coordination-heat', { subject: 'GME' }, TEST_KEY);
     expect(status).toBe(200);
     expect(isError).toBe(false);
+    // No matching signal in the window: an explicit answer without a score.
+    // Which of the two comes back depends on the day, so both are right.
+    if (upstream?.['status'] === 'insufficient_data') {
+      expectHasAll(upstream, ['subject', 'summary', 'signals_found', 'sources_checked', 'window_hours']);
+      expect(upstream['signals_found']).toBe(0);
+      expect(upstream, 'no score is made up').not.toHaveProperty('score');
+      expect(upstream, 'no band is made up').not.toHaveProperty('band');
+      return;
+    }
     // The Worker forwards to the free-text subject scorer. Its 200 shape is
     // { subject, score, band, summary, signals_found, sources_checked,
     // window_hours }. This deliberately differs from the pre-rename 6-tab
@@ -144,16 +153,19 @@ liveDescribe('live contract: 7 tools vs mcp.verityskills.com', () => {
   // 3. morning-brief authenticated shape (spec appendix, verbatim). The
   // Worker schema now requires a non-empty watchlist and no longer
   // advertises the no-op `date` field.
+  // The Worker gives the upstream 30 seconds, so the default 5 are too few.
   it('morning-brief (authenticated) returns variant/subject/tickers/asof', async () => {
+    const startedAt = Date.now();
     const { status, upstream, isError } = await callTool(
       'morning-brief',
       { watchlist: ['AAPL', 'NVDA'] },
       TEST_KEY,
     );
+    console.log(`morning-brief answered in ${Date.now() - startedAt} ms`);
     expect(status).toBe(200);
     expect(isError).toBe(false);
     expectHasAll(upstream, ['variant', 'subject', 'tickers', 'asof']);
-  });
+  }, 35_000);
 
   // 4. verity-scan authenticated shape (spec appendix, verbatim). subject
   // alias wraps to a single-element tickers array upstream.

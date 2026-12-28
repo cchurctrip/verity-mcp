@@ -512,8 +512,8 @@ const handler = {
       // returns 401 + WWW-Authenticate with the INVALID_BEARER_FORMAT
       // code, which gives clients a distinct signal ("you sent something,
       // but I don't recognize it" vs "you sent nothing"). Valid vtk_ or
-      // vto_ tokens pass through; OAuth-token validity is re-checked at
-      // tools/call dispatch time against mcp_oauth_tokens.
+      // vto_ tokens pass through; OAuth-token validity is checked on
+      // every method against mcp_oauth_tokens (handleMcpRequest).
       const inboundAuth = readBearer(req);
       if (inboundAuth.kind === 'absent') {
         return new Response(
@@ -527,7 +527,8 @@ const handler = {
             headers: {
               ...CORS_HEADERS,
               'Content-Type': 'application/json',
-              'WWW-Authenticate': buildChallenge(env, url.pathname),
+              // No token was sent, so no `error` in the challenge.
+              'WWW-Authenticate': buildChallenge(env, url.pathname, false),
             },
           },
         );

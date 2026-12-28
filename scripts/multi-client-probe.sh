@@ -146,17 +146,17 @@ else
   fail "/oauth/token unknown code" "status=$TOKEN_STATUS error=$TOKEN_ERR body=${TOKEN_BODY:0:200}"
 fi
 
-# Probe 12: tools/call with fake vto_ Bearer rejects (auth.ts vto_ branch
-# resolves the bearer against mcp_oauth_tokens, finds no row, returns
-# oauth_token_invalid). Uses tools/call (not initialize, which is the
-# transport handshake and runs unauthenticated). Asserts the vto_ branch
+# Probe 12: a fake vto_ Bearer is rejected (the vto_ branch resolves the
+# bearer against mcp_oauth_tokens, finds no row, returns
+# oauth_token_invalid). Uses initialize, the first request of a client: a
+# dead token must be refused there, not only on tools/call. Asserts the vto_ branch
 # is wired AND that the response carries the WWW-Authenticate header on
 # the 401 path per RFC 6750. Token-passthrough ban (parent spec line 387)
 # is enforced structurally upstream (no curl probe can verify it
 # end-to-end without intercepting the upstream fetch); the integration
 # test at tests/oauth-integration.test.ts:119 is the load-bearing pin.
-echo "Probe 12/12: /mcp tools/call rejects fake vto_ Bearer"
-call_body='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"morning-brief","arguments":{}}}'
+echo "Probe 12/12: /mcp initialize rejects fake vto_ Bearer"
+call_body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
 MCP_RES=$(curl -sS -m 10 -i -X POST "$BASE_URL/mcp" \
   -H "content-type: application/json" \
   -H "Authorization: Bearer vto_probefake$(date +%s)" \
@@ -169,11 +169,11 @@ MCP_WWWAUTH=$(printf '%s' "$MCP_RES" | { grep -i '^www-authenticate:' || true; }
 MCP_BODY=$(printf '%s' "$MCP_RES" | awk 'BEGIN{b=0} /^\r?$/{b=1;next} b{print}')
 MCP_ERR_CODE=$(printf '%s' "$MCP_BODY" | jq -r '.error.data.code // empty' 2>/dev/null || echo "")
 if [ "$MCP_STATUS" = "401" ] && [ -n "$MCP_WWWAUTH" ]; then
-  pass "/mcp tools/call fake vto_: 401 + WWW-Authenticate per RFC 6750"
+  pass "/mcp initialize fake vto_: 401 + WWW-Authenticate per RFC 6750"
 elif [ -n "$MCP_ERR_CODE" ] && printf '%s' "$MCP_ERR_CODE" | grep -qiE 'oauth|token|unauthor'; then
-  pass "/mcp tools/call fake vto_: JSON-RPC error envelope ($MCP_ERR_CODE)"
+  pass "/mcp initialize fake vto_: JSON-RPC error envelope ($MCP_ERR_CODE)"
 else
-  fail "/mcp tools/call fake vto_" "status=$MCP_STATUS www-auth=$MCP_WWWAUTH err_code=$MCP_ERR_CODE body=${MCP_BODY:0:200}"
+  fail "/mcp initialize fake vto_" "status=$MCP_STATUS www-auth=$MCP_WWWAUTH err_code=$MCP_ERR_CODE body=${MCP_BODY:0:200}"
 fi
 
 # ================================================================
