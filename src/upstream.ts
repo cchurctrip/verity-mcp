@@ -243,7 +243,8 @@ export type ProxyOutcome =
   //   'unknown_token'                token hash not found in mcp_oauth_tokens
   //   'expired'                      stored expires_at <= now
   //   'audience_mismatch'            stored aud_uri !== CANONICAL_RESOURCE_URI
-  //   'db_unreachable'               Supabase HTTP error or network failure
+  //   'db_unreachable'               Supabase HTTP error, network failure, no
+  //                                  answer in time, or an answer without rows
   //   'oauth_misconfigured'          SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing
   //   'oauth_killed'                 MCP_OAUTH_KILL_SWITCH === 'on'
   | {
@@ -294,6 +295,10 @@ export async function checkOauthToken(
   const row = lookup.rows[0];
   if (row === undefined) {
     return { kind: 'oauth_token_invalid', reason: 'unknown_token' };
+  }
+  // Every stored row has these. Without them the answer is broken, not the token.
+  if (![row.expires_at, row.aud_uri, row.user_id].every((v) => typeof v === 'string' && v !== '')) {
+    return { kind: 'oauth_token_invalid', reason: 'db_unreachable' };
   }
   // Written so that an unreadable date counts as expired.
   if (!(Date.parse(row.expires_at) > Date.now())) {

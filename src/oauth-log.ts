@@ -42,6 +42,7 @@ export const OAUTH_REASONS = [
   'refresh_reused',
   'refresh_race_lost',
   'repeat_rate_limited',
+  'repeat_next_used',
   'connection_revoked',
   'db_unreachable',
   'db_error',
@@ -181,7 +182,8 @@ export function resourceForm(raw: string | null | undefined, accepted: boolean):
 // Registration and sign-in start need no secret, so anybody can call them as
 // often as they like. The budget keeps a flood from burying the lines that
 // matter. Each event has its own, so a flood of registrations cannot hide a
-// token request. A reused token is always logged.
+// token request. A reused token is always logged, and so is a late repeat that
+// did not end its connection: it may be a thief.
 const LINES_PER_MINUTE: Record<OauthEvent, number> = { register: 60, authorize: 60, token: 300 };
 const windows = new Map<OauthEvent, { startMs: number; lines: number; suppressed: number }>();
 
@@ -193,7 +195,10 @@ export function logOauthEvent(fields: OauthLogFields, nowMs: number = Date.now()
     w = { startMs: nowMs, lines: 0, suppressed: 0 };
     windows.set(fields.event, w);
   }
-  const always = fields.reason === 'refresh_reused' || fields.reason === 'code_reused';
+  const always =
+    fields.reason === 'refresh_reused' ||
+    fields.reason === 'code_reused' ||
+    fields.reason === 'repeat_next_used';
   if (!always && w.lines >= LINES_PER_MINUTE[fields.event]) {
     w.suppressed += 1;
     return;

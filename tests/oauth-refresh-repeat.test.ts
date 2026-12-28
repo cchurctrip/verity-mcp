@@ -45,6 +45,8 @@ describe('a client sends the same refresh token twice', () => {
     // use of the old one is still recognized.
     expect((await refresh([...seen][0]!)).status).toBe(200);
     expect((await refresh([...seen][0]!)).reason).toBe('repeat_answered');
+    expect((await refresh(FIRST)).reason).toBe('repeat_next_used');
+    wait(60_001);
     expect((await refresh(FIRST)).reason).toBe('refresh_reused');
   });
 
@@ -56,13 +58,6 @@ describe('a client sends the same refresh token twice', () => {
     const late = await refresh(FIRST);
     expect(late).toMatchObject({ status: 400, reason: 'refresh_reused' });
     expect(late.body['error']).toBe('invalid_grant');
-    expectConnectionEnded();
-  });
-
-  it('is not answered once the next token was used, even inside the 60 seconds', async () => {
-    const a = await refresh(FIRST);
-    expect((await refresh(a.refresh)).status).toBe(200);
-    expect(await refresh(FIRST)).toMatchObject({ status: 400, reason: 'refresh_reused' });
     expectConnectionEnded();
   });
 
@@ -88,6 +83,163 @@ describe('a client sends the same refresh token twice', () => {
       }),
       { numRuns: 40 },
     );
+  }, 30_000);
+});
+
+describe('a repeat arrives after the next token was used', () => {
+  // No token, and a word that lets the official client library keep its own.
+  const LATE = { status: 429, reason: 'repeat_next_used', body: { error: 'too_many_requests' } };
+  const expectNoToken = (r: Reply): void => {
+    expect(Object.keys(r.body).sort()).toEqual(['error', 'error_description']);
+  };
+
+  it('inside the 60 seconds: refused without a token, and the newest token still works', async () => {
+    const a = await refresh(FIRST);
+    const b = await refresh(a.refresh);
+    const access = w.db.rows('mcp_oauth_tokens').length;
+    wait(60_000);
+    const late = await refresh(FIRST);
+    expect(late).toMatchObject(LATE);
+    expectNoToken(late);
+    expect(w.db.rows('mcp_oauth_tokens')).toHaveLength(access);
+    expect(w.db.rows('mcp_oauth_revoked_installations')).toHaveLength(0);
+    expect(await accessWorks(b.access)).toBe(true);
+    expect((await refresh(b.refresh)).status).toBe(200);
+  });
+
+  it('one millisecond after the 60 seconds it ends the connection, however far the line went', async () => {
+    let t = (await refresh(FIRST)).refresh;
+    for (let i = 0; i < 3; i++) {
+      wait(10_000);
+      t = (await refresh(t)).refresh;
+    }
+    // Later uses of newer tokens do not make the time of the first one longer.
+    wait(30_001);
+    expect(await refresh(FIRST)).toMatchObject({ status: 400, reason: 'refresh_reused' });
+    expectConnectionEnded();
+  });
+
+  it('a thief who rotates twice at once is cut off at the first repeat after the 60 seconds, not before', async () => {
+    const thief = await refresh((await refresh(FIRST)).refresh);
+    wait(5_000);
+    expect(await refresh(FIRST)).toMatchObject(LATE);
+    expect((await refresh(thief.refresh)).status).toBe(200);
+    wait(55_001);
+    expect((await refresh(FIRST)).reason).toBe('refresh_reused');
+    expectConnectionEnded();
+  });
+
+  it('the same for the second token of the line', async () => {
+    const stolen = (await refresh(FIRST)).refresh;
+    wait(HOUR);
+    await refresh((await refresh(stolen)).refresh);
+    expect(await refresh(stolen)).toMatchObject(LATE);
+    // The first token is out of its time, and still a sign of theft.
+    expect((await refresh(FIRST)).reason).toBe('refresh_reused');
+    expectConnectionEnded();
+  });
+
+  it.each([
+    ['revoked, not rotated', { last_used_at: null }],
+    ['of another connection', { installation_id: '99999999-9999-4999-8999-999999999999' }],
+    ['of another person', { user_id: '99999999-9999-4999-8999-999999999999' }],
+  ])('the next token is used but %s: ends the connection', async (_n, over) => {
+    const a = await refresh(FIRST);
+    await refresh(a.refresh);
+    Object.assign(w.db.rows('mcp_oauth_refresh_tokens')[1]!, over);
+    expect((await refresh(FIRST)).reason).toBe('refresh_reused');
+    expect(w.db.rows('mcp_oauth_revoked_installations')).toHaveLength(1);
+  });
+
+  it('the next token is stored and used between two reads of the repeat', async () => {
+    const a = await refresh(FIRST);
+    // Not stored yet when the repeat looks for it.
+    const [stored] = w.db.rows('mcp_oauth_refresh_tokens').splice(1, 1);
+    let ran = false;
+    w.db.intercept = async (c) => {
+      if (ran || c.method !== 'GET' || !c.query.includes('revoked_at=is.null')) return;
+      ran = true;
+      w.db.rows('mcp_oauth_refresh_tokens').push(stored!);
+      expect((await refresh(a.refresh)).status).toBe(200);
+    };
+    expect(await refresh(FIRST)).toMatchObject(LATE);
+    expect(ran).toBe(true);
+    expect(liveRefresh()).toBe(1);
+  });
+
+  /**
+   * Runs the servers one step at a time; a step ends at the next database
+   * request. Each turn lets one server do some steps, so a request can stay on
+   * its way while others finish theirs.
+   */
+  async function inTurns(
+    servers: Array<(pause: () => Promise<void>) => Promise<void>>,
+    turns: Array<{ who: number; steps: number }>,
+  ): Promise<void> {
+    const paused = new Map<number, () => void>();
+    let current = 0;
+    let stepDone = (): void => {};
+    const pause = (): Promise<void> =>
+      new Promise((go) => {
+        paused.set(current, go);
+        stepDone();
+      });
+    const step = (who: number, run: () => void): Promise<void> =>
+      new Promise((done) => {
+        current = who;
+        stepDone = done;
+        run();
+      });
+    w.db.intercept = pause;
+    const all = servers.map(() => Promise.resolve());
+    for (const [i, server] of servers.entries()) {
+      await step(i, () => void (all[i] = server(pause).then(() => stepDone())));
+    }
+    for (let t = 0; paused.size > 0; t++) {
+      const { who, steps } = turns[t % turns.length]!;
+      const chosen = [...paused.keys()].sort()[who % paused.size]!;
+      for (let i = 0; i < steps && paused.has(chosen); i++) {
+        const go = paused.get(chosen)!;
+        paused.delete(chosen);
+        await step(chosen, go);
+      }
+    }
+    await Promise.all(all);
+  }
+
+  it('servers that share one store never end their connection, whatever the order', async () => {
+    let late = 0;
+    const turn = fc.record({ who: fc.nat(5), steps: fc.integer({ min: 1, max: 12 }) });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 3, max: 6 }),
+        fc.array(turn, { minLength: 4, maxLength: 20 }),
+        async (n, turns) => {
+          await newConnection();
+          let store = FIRST;
+          const replies: Reply[] = [];
+          const server = async (pause: () => Promise<void>): Promise<void> => {
+            await pause();
+            const token = store;
+            await pause();
+            const r = await refresh(token);
+            replies.push(r);
+            if (r.status === 200) store = r.refresh;
+          };
+          await inTurns(Array(n).fill(server), turns);
+          expect(replies).toHaveLength(n);
+          for (const r of replies.filter((x) => x.status !== 200)) {
+            expect(r).toMatchObject(LATE);
+            late += 1;
+          }
+          expect(w.db.rows('mcp_oauth_revoked_installations')).toHaveLength(0);
+          expect(liveRefresh()).toBe(1);
+        },
+      ),
+      { numRuns: 200 },
+    );
+    // Otherwise this test never reached the case it is about.
+    expect(late).toBeGreaterThan(0);
   }, 30_000);
 });
 
@@ -117,8 +269,17 @@ describe('a second request finishes while the first one is about to store the ne
       const second = await refresh(FIRST);
       expect((await refresh(second.refresh)).status).toBe(200);
     });
-    expect(await refresh(FIRST)).toMatchObject({ status: 400, reason: 'refresh_race_lost' });
+    // Not invalid_grant: the client library would then delete the newest token too.
+    expect(await refresh(FIRST)).toMatchObject({ status: 429, reason: 'repeat_next_used', body: { error: 'too_many_requests' } });
     expect(liveRefresh()).toBe(1);
+  });
+
+  it('if the next token was revoked by then, the late one is refused for good', async () => {
+    beforeStoring(async () => {
+      await refresh(FIRST);
+      for (const r of w.db.rows('mcp_oauth_refresh_tokens')) r['revoked_at'] ??= new Date().toISOString();
+    });
+    expect(await refresh(FIRST)).toMatchObject({ status: 400, reason: 'refresh_race_lost' });
   });
 });
 
@@ -348,4 +509,14 @@ describe('tokens from the older version keep working', () => {
     w.db.intercept = null;
     expect((await refresh(FIRST)).status).toBe(200);
   });
+
+  it.each(['', '{}', '{"message":"gateway"}', 'null', '[null]'])(
+    'a read answered with 200 and %j is a fault, not an unknown token',
+    async (text) => {
+      w.db.intercept = () => new Response(text);
+      expect(await refresh(FIRST)).toMatchObject({ status: 503, reason: 'db_unreachable' });
+      w.db.intercept = null;
+      expect((await refresh(FIRST)).status).toBe(200);
+    },
+  );
 });

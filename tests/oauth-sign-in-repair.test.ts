@@ -116,6 +116,9 @@ describe('what stays a success or a fault', () => {
     ['the database answers 401', () => { db.intercept = () => new Response('{}', { status: 401 }); }],
     ['the database does not answer', () => { db.intercept = () => { throw new Error('down'); }; }],
     ['the database answers rubbish', () => { db.intercept = () => new Response('<html>'); }],
+    ...['', '{}', '{"message":"gateway"}', 'null', '[null]', '[{}]', '[{"expires_at":"2999-01-01T00:00:00Z","aud_uri":"https://mcp.verityskills.com","user_id":""}]'].map(
+      (text): [string, () => void] => [`the database answers 200 with ${text || 'nothing'}`, () => { db.intercept = () => new Response(text); }],
+    ),
     ['a setting is missing', () => { delete env.SUPABASE_URL; }],
     ['the shared secret is missing', () => { delete env.WORKER_SHARED_SECRET; }],
     ['sign-in is switched off', () => { env.MCP_OAUTH_KILL_SWITCH = 'on'; }],
@@ -126,6 +129,11 @@ describe('what stays a success or a fault', () => {
       expect([name, res.status, res.headers.get('www-authenticate')]).toEqual([name, 503, null]);
       expect(res.headers.get('retry-after')).toBe('60');
     }
+  });
+
+  it('an empty list is a real answer: the token is unknown', async () => {
+    db.intercept = () => new Response('[]');
+    expect((await rpc('/mcp', METHODS[0]![1], `Bearer ${LIVE}`)).status).toBe(401);
   });
 
   it('another scheme is refused, and is not called a dead token', async () => {
