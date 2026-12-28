@@ -151,7 +151,10 @@ describe('a repeat arrives after the next token was used', () => {
     expect(w.db.rows('mcp_oauth_revoked_installations')).toHaveLength(1);
   });
 
-  it('the next token is stored and used between two reads of the repeat', async () => {
+  it.each([
+    ['used', {}, LATE],
+    ['revoked, not rotated', { last_used_at: null }, { status: 400, reason: 'refresh_reused' }],
+  ])('the next token is stored and %s between two reads of the repeat', async (_n, over, answer) => {
     const a = await refresh(FIRST);
     // Not stored yet when the repeat looks for it.
     const [stored] = w.db.rows('mcp_oauth_refresh_tokens').splice(1, 1);
@@ -161,10 +164,13 @@ describe('a repeat arrives after the next token was used', () => {
       ran = true;
       w.db.rows('mcp_oauth_refresh_tokens').push(stored!);
       expect((await refresh(a.refresh)).status).toBe(200);
+      Object.assign(stored!, over);
     };
-    expect(await refresh(FIRST)).toMatchObject(LATE);
+    const late = await refresh(FIRST);
+    expect(late).toMatchObject(answer);
     expect(ran).toBe(true);
-    expect(liveRefresh()).toBe(1);
+    if (late.status === 429) expect(liveRefresh()).toBe(1);
+    else expectConnectionEnded();
   });
 
   /**
@@ -207,7 +213,7 @@ describe('a repeat arrives after the next token was used', () => {
     await Promise.all(all);
   }
 
-  it('servers that share one store never end their connection, whatever the order', async () => {
+  it('servers that share one store never end their connection during the burst, whatever the order', async () => {
     let late = 0;
     const turn = fc.record({ who: fc.nat(5), steps: fc.integer({ min: 1, max: 12 }) });
     await fc.assert(
@@ -499,12 +505,27 @@ describe('tokens from the older version keep working', () => {
     }
   });
 
+  // Not server_error: for that word the official client library starts a new sign-in.
+  const DOWN = { status: 503, reason: 'db_unreachable', body: { error: 'temporarily_unavailable' } };
+
+  it.each(['GET', 'PATCH', 'POST'])('a %s that runs out of time says try again, and the token still works', async (method) => {
+    w.db.intercept = (c) => {
+      if (c.method === method) throw new DOMException('The operation timed out.', 'TimeoutError');
+    };
+    const r = await refresh(FIRST);
+    expect(r).toMatchObject(DOWN);
+    // A client that waited out the 60 seconds would end its own connection.
+    expect(r.headers).not.toHaveProperty('Retry-After');
+    w.db.intercept = null;
+    expect((await refresh(FIRST)).status).toBe(200);
+  });
+
   it('a database that does not answer is a 5xx and changes nothing', async () => {
     w.db.intercept = () => {
       throw new Error('SECRET DB TEXT');
     };
     const r = await refresh(FIRST);
-    expect(r).toMatchObject({ status: 503, reason: 'db_unreachable' });
+    expect(r).toMatchObject(DOWN);
     expect(JSON.stringify(r.body)).not.toContain('SECRET DB TEXT');
     w.db.intercept = null;
     expect((await refresh(FIRST)).status).toBe(200);
@@ -514,7 +535,7 @@ describe('tokens from the older version keep working', () => {
     'a read answered with 200 and %j is a fault, not an unknown token',
     async (text) => {
       w.db.intercept = () => new Response(text);
-      expect(await refresh(FIRST)).toMatchObject({ status: 503, reason: 'db_unreachable' });
+      expect(await refresh(FIRST)).toMatchObject(DOWN);
       w.db.intercept = null;
       expect((await refresh(FIRST)).status).toBe(200);
     },

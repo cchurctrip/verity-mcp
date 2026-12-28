@@ -39,7 +39,7 @@ import {
   sha256Hex,
   verifyPkceS256,
 } from './oauth-crypto';
-import type { OauthReason } from './oauth-log';
+import { connectionMark, type OauthReason } from './oauth-log';
 import {
   CANONICAL_RESOURCE_URI,
   isCanonicalEquivalentResource,
@@ -91,6 +91,8 @@ export interface OauthTokenResponse {
   headers?: Record<string, string>;
   /** Why, from a fixed list. For the log line; never sent to the client. */
   reason: OauthReason;
+  /** connectionMark() of a connection with a repeated token. For the log line only. */
+  connection?: string;
   /** The parsed request, for the log line. Holds secrets: log only cleaned parts. */
   params?: Record<string, string>;
 }
@@ -345,7 +347,7 @@ async function handleAuthorizationCodeGrant(
   // pair for the same code (Bugbot HIGH on PR #17).
   const nowIso = new Date().toISOString();
   const usedMark = await markCodeUsedIfUnused(db, codeHash, nowIso);
-  if (usedMark.kind !== 'ok') return storageFault(usedMark, 500);
+  if (usedMark.kind !== 'ok') return storageFault(usedMark);
   if (usedMark.rows.length === 0) {
     // The race loser. The winning request will mint tokens; this request
     // must not. Treat as invalid_grant from the caller's perspective.
@@ -459,7 +461,7 @@ async function handleRefreshTokenGrant(
     new Date().toISOString(),
     next !== null,
   );
-  if (claim.kind !== 'ok') return storageFault(claim, 500);
+  if (claim.kind !== 'ok') return storageFault(claim);
   if (claim.rows.length === 0) {
     // Somebody else used or revoked it after our read. Read again to see
     // which, and treat a normal rotation as the repeat it is.
@@ -492,7 +494,7 @@ async function answerRepeat(
   if (successor !== undefined) {
     if (!sameConnection(successor, row)) return refuseReuse(db, row);
     if (successor.revoked_at !== null) {
-      return isRepeatableRotation(successor) ? nextAlreadyUsed() : refuseReuse(db, row);
+      return isRepeatableRotation(successor) ? nextAlreadyUsed(row.installation_id) : refuseReuse(db, row);
     }
     if (noteRepeatForRefreshToken(row.token_hash)) return tooManyRepeats();
     const access = await mintAccessToken(db, grantOf(row));
@@ -513,7 +515,9 @@ async function answerRepeat(
     const again = await findRefreshTokenByHash(db, nextHash);
     if (again.kind !== 'ok') return storageFault(again);
     const now = again.rows[0];
-    return now !== undefined && isRepeatableRotation(now) ? nextAlreadyUsed() : refuseReuse(db, row);
+    return now !== undefined && isRepeatableRotation(now)
+      ? nextAlreadyUsed(row.installation_id)
+      : refuseReuse(db, row);
   }
   if (noteRepeatForRefreshToken(row.token_hash)) return tooManyRepeats();
   return mintTokenPair(db, grantOf(row), next, 'repeat_answered');
@@ -538,7 +542,10 @@ function sameConnection(a: OauthRefreshTokenRow, b: OauthRefreshTokenRow): boole
 
 async function refuseReuse(db: Db, row: OauthRefreshTokenRow): Promise<OauthTokenResponse> {
   await endConnection(db, 'refresh_token_replay', row);
-  return errorResponse('invalid_grant', 'refresh token revoked', 400, 'refresh_reused');
+  return {
+    ...errorResponse('invalid_grant', 'refresh token revoked', 400, 'refresh_reused'),
+    connection: await connectionMark(row.installation_id),
+  };
 }
 
 /**
@@ -561,15 +568,19 @@ function tooManyRepeats(): OauthTokenResponse {
  * The token that follows was itself used a moment ago, by a normal rotation:
  * several servers refreshed close together and this request is late. No token
  * and no end of the connection. A thief can cause the same picture, so the
- * reason is always logged. No `Retry-After`, as in tooManyRepeats().
+ * reason is always logged, with the mark of the connection. No `Retry-After`,
+ * as in tooManyRepeats().
  */
-function nextAlreadyUsed(): OauthTokenResponse {
-  return errorResponse(
-    'too_many_requests',
-    'This refresh token was already replaced. Use the newest one.',
-    429,
-    'repeat_next_used',
-  );
+async function nextAlreadyUsed(installationId: string): Promise<OauthTokenResponse> {
+  return {
+    ...errorResponse(
+      'too_many_requests',
+      'This refresh token was already replaced. Use the newest one.',
+      429,
+      'repeat_next_used',
+    ),
+    connection: await connectionMark(installationId),
+  };
 }
 
 function raceLost(): OauthTokenResponse {
@@ -614,7 +625,7 @@ async function mintAccessToken(db: Db, grant: Grant): Promise<string | OauthToke
     expires_at: new Date(Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString(),
   });
   if (inserted.kind === 'ok') return accessToken;
-  return isFencedInstallation(inserted) ? fencedGrant() : storageFault(inserted, 500);
+  return isFencedInstallation(inserted) ? fencedGrant() : storageFault(inserted);
 }
 
 /**
@@ -648,13 +659,13 @@ async function mintTokenPair(
     // Two requests with one refresh token store the same next token. The
     // second insert hits the primary key: the token is there, as wanted.
     const storedByTwin = derived !== null && isDuplicateRow(inserted);
-    if (!storedByTwin) return storageFault(inserted, 500);
+    if (!storedByTwin) return storageFault(inserted);
     const twin = await findRefreshTokenByHash(db, refreshHash);
     if (twin.kind !== 'ok') return storageFault(twin);
     const stored = twin.rows[0];
     if (stored === undefined) return raceLost();
     if (stored.revoked_at !== null) {
-      return isRepeatableRotation(stored) ? nextAlreadyUsed() : raceLost();
+      return isRepeatableRotation(stored) ? nextAlreadyUsed(grant.installationId) : raceLost();
     }
     return tokenReply(access, refreshToken, grant.scope, 'repeat_answered');
   }
@@ -699,16 +710,21 @@ function isExpired(expiresAt: string): boolean {
   return !(Date.parse(expiresAt) > Date.now());
 }
 
-/** A database fault. The reply and the log carry no text from the database. */
+/**
+ * A database fault. The reply and the log carry no text from the database.
+ *
+ * No usable answer is `temporarily_unavailable`: the official client library
+ * then keeps its tokens and tries again later. For `server_error` it starts a
+ * new sign-in. No `Retry-After`, as in tooManyRepeats().
+ */
 function storageFault(
   result: { kind: 'http_error'; status: number } | { kind: 'network_error' },
-  status?: number,
 ): OauthTokenResponse {
   const unreachable = result.kind === 'network_error';
   return errorResponse(
-    'server_error',
+    unreachable ? 'temporarily_unavailable' : 'server_error',
     'Sign-in storage is not available right now. Try again.',
-    status ?? (unreachable ? 503 : 500),
+    unreachable ? 503 : 500,
     unreachable ? 'db_unreachable' : 'db_error',
   );
 }

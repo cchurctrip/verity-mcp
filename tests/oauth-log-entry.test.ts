@@ -6,7 +6,9 @@ import { createExecutionContext } from 'cloudflare:test';
 import worker, { type Env } from '../src/index';
 import { CANONICAL_RESOURCE_URI } from '../src/oauth-canonical';
 import { _resetOauthLogForTests } from '../src/oauth-log';
+import { sha256Hex } from '../src/oauth-crypto';
 import { _resetRateLimitForTests } from '../src/oauth-rate-limit';
+import { FakeDb } from './support/fake-db';
 
 const HOST = 'https://mcp.verityskills.com';
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
@@ -164,4 +166,37 @@ it.each([['code', CODE], ['refresh', REFRESH]])('%s: no text of the database in 
   expect((await token(fields)).status).toBe(400);
   expect(lines.join('')).toContain('oauth_connection_end_incomplete');
   expect(lines.join('')).not.toContain(DB_TEXT);
+});
+
+it('a late repeat and the end of the same connection carry the same mark, and never its id', async () => {
+  const db = new FakeDb();
+  vi.stubGlobal('fetch', db.fetch);
+  env.MCP_REFRESH_DERIVATION_SECRET = 'test-only-secret-test-only-secret-0001';
+  vi.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+  try {
+    const ids = ['11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333333'];
+    const marks: unknown[] = [];
+    for (const id of ids) {
+      lines = [];
+      const first = `${SECRETS.refresh}-${id}`;
+      db.rows('mcp_oauth_refresh_tokens').push({
+        ...ROW, token_hash: await sha256Hex(first), installation_id: id, created_at: new Date().toISOString(),
+      });
+      const send = async (value: string): Promise<string> =>
+        ((await (await token({ ...REFRESH, refresh_token: value })).json()) as Record<string, string>)['refresh_token']!;
+      await send(await send(first));
+      await send(first);
+      vi.setSystemTime(Date.now() + 60_001);
+      await send(first);
+      expect(oauthLines().map((l) => l['reason'])).toEqual(['ok', 'ok', 'repeat_next_used', 'refresh_reused']);
+      const [, , late, ended] = oauthLines();
+      expect(late!['connection']).toBe((await sha256Hex(id)).slice(0, 12));
+      expect(ended!['connection']).toBe(late!['connection']);
+      expect(lines.join('')).not.toContain(id);
+      marks.push(late!['connection']);
+    }
+    expect(new Set(marks).size).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
