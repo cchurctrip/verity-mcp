@@ -381,6 +381,11 @@ async function handleAuthorizationCodeGrant(
  * a token of its own. So there is always one line of tokens, and a thief who
  * took part in it is found when that one next token is used twice.
  *
+ * If the next token was itself used by then, the repeat gets nothing, and the
+ * connection ends only when the repeat comes after REFRESH_REPEAT_WINDOW_MS.
+ * This postpones the detection of a thief on purpose: see "Repeated refresh
+ * tokens" in THREAT_MODEL.md before you change it.
+ *
  * The order of the checks is part of the protection: the address, the client,
  * the audience and the expiry are checked before a repeat is answered.
  */
@@ -470,8 +475,8 @@ async function handleRefreshTokenGrant(
 }
 
 /**
- * A refresh token that was used before. Either it gets the same next token
- * again, or its connection ends.
+ * A refresh token that was used before. It gets the same next token again, or
+ * a refusal that changes nothing, or its connection ends.
  */
 async function answerRepeat(
   db: Db,
@@ -485,9 +490,9 @@ async function answerRepeat(
   const successor = found.rows[0];
 
   if (successor !== undefined) {
-    // Used already, or not from this connection: no second answer.
-    if (successor.revoked_at !== null || !sameConnection(successor, row)) {
-      return refuseReuse(db, row);
+    if (!sameConnection(successor, row)) return refuseReuse(db, row);
+    if (successor.revoked_at !== null) {
+      return isRepeatableRotation(successor) ? nextAlreadyUsed() : refuseReuse(db, row);
     }
     if (noteRepeatForRefreshToken(row.token_hash)) return tooManyRepeats();
     const access = await mintAccessToken(db, grantOf(row));
@@ -503,7 +508,13 @@ async function answerRepeat(
   const live = await findLiveRefreshTokens(db, row.installation_id);
   if (live.kind !== 'ok') return storageFault(live);
   const nextHash = await sha256Hex(next);
-  if (live.rows.some((r) => r.token_hash !== nextHash)) return refuseReuse(db, row);
+  if (live.rows.some((r) => r.token_hash !== nextHash)) {
+    // Or the next token was stored and used between our two reads.
+    const again = await findRefreshTokenByHash(db, nextHash);
+    if (again.kind !== 'ok') return storageFault(again);
+    const now = again.rows[0];
+    return now !== undefined && isRepeatableRotation(now) ? nextAlreadyUsed() : refuseReuse(db, row);
+  }
   if (noteRepeatForRefreshToken(row.token_hash)) return tooManyRepeats();
   return mintTokenPair(db, grantOf(row), next, 'repeat_answered');
 }
@@ -543,6 +554,21 @@ function tooManyRepeats(): OauthTokenResponse {
     'Too many requests with this refresh token. Use the newest one.',
     429,
     'repeat_rate_limited',
+  );
+}
+
+/**
+ * The token that follows was itself used a moment ago, by a normal rotation:
+ * several servers refreshed close together and this request is late. No token
+ * and no end of the connection. A thief can cause the same picture, so the
+ * reason is always logged. No `Retry-After`, as in tooManyRepeats().
+ */
+function nextAlreadyUsed(): OauthTokenResponse {
+  return errorResponse(
+    'too_many_requests',
+    'This refresh token was already replaced. Use the newest one.',
+    429,
+    'repeat_next_used',
   );
 }
 
@@ -625,7 +651,11 @@ async function mintTokenPair(
     if (!storedByTwin) return storageFault(inserted, 500);
     const twin = await findRefreshTokenByHash(db, refreshHash);
     if (twin.kind !== 'ok') return storageFault(twin);
-    if (twin.rows[0]?.revoked_at !== null) return raceLost();
+    const stored = twin.rows[0];
+    if (stored === undefined) return raceLost();
+    if (stored.revoked_at !== null) {
+      return isRepeatableRotation(stored) ? nextAlreadyUsed() : raceLost();
+    }
     return tokenReply(access, refreshToken, grant.scope, 'repeat_answered');
   }
   return tokenReply(access, refreshToken, grant.scope, reason);
