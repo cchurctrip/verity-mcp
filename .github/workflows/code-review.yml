@@ -16,11 +16,12 @@ concurrency:
 jobs:
   codex-review:
     name: Codex Code Review (gpt-5.5)
+    # CI runner cost policy exception (unverified): no workflow here has used Ubicloud yet, and a job never starts if the repository is not connected to it. Refs #68
     runs-on: ubuntu-latest
     if: ${{ !github.event.pull_request.draft }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
