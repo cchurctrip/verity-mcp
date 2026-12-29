@@ -434,7 +434,7 @@ describe('handleOauthToken authorization_code grant', () => {
   });
 });
 
-describe('VRT-968: a fenced installation (SQLSTATE VR962) answers invalid_grant, not a 500', () => {
+describe('VRT-968: a fenced installation (SQLSTATE VR962) answers invalid_grant, not a fault', () => {
   // The body PostgREST returns for the migration-181 trigger, measured against a real PostgREST 2026-09-29.
   const FENCED = { code: 'VR962', details: null, hint: null, message: 'oauth installation revoked' };
 
@@ -452,15 +452,15 @@ describe('VRT-968: a fenced installation (SQLSTATE VR962) answers invalid_grant,
     expect(JSON.stringify(res.body)).not.toContain('vto_');
   });
 
-  it('any other insert failure is still server_error 500 (a different 400, a 500, a non-JSON body)', async () => {
+  it('any other insert failure is a fault, 503 (a different 400, a 500, a non-JSON body)', async () => {
     for (const access of [
       { status: 400, body: { code: '23514', message: 'check violation' } },
       { status: 500, body: { code: 'VR962' } },
       { status: 409, body: { code: '23505' } },
     ]) {
       const { res } = await runHappyPathAuthorizationCode({ access });
-      expect(res.status).toBe(500);
-      expect((res.body as Record<string, unknown>).error).toBe('server_error');
+      expect(res.status).toBe(503);
+      expect((res.body as Record<string, unknown>).error).toBe('temporarily_unavailable');
     }
   });
 });
@@ -553,6 +553,8 @@ describe('handleOauthToken refresh_token grant', () => {
     const { fetchImpl, calls } = makeFetchStub([
       // 1. SELECT refresh row
       { matchUrl: '/rest/v1/mcp_oauth_refresh_tokens?select=', status: 200, body: [refreshRow] },
+      // the sign-in time of the connection
+      { matchUrl: '/rest/v1/mcp_oauth_refresh_tokens?select=created_at', status: 200, body: [{ created_at: refreshRow.created_at }] },
       // 2. CLAIM (PATCH with revoked_at=is.null filter, sets revoked_at)
       //    iter-5: switched from hard-DELETE to soft-revoke so a replay of
       //    the rotated refresh lands at the revoked-row branch and fires
@@ -670,6 +672,7 @@ describe('handleOauthToken refresh_token grant', () => {
     };
     const { fetchImpl, calls } = makeFetchStub([
       { matchUrl: '/rest/v1/mcp_oauth_refresh_tokens?select=', status: 200, body: [refreshRow] },
+      { matchUrl: '/rest/v1/mcp_oauth_refresh_tokens?select=created_at', status: 200, body: [{ created_at: refreshRow.created_at }] },
       // Claim loses the race: 0 rows deleted because the winner already revoked
       { matchUrl: '/rest/v1/mcp_oauth_refresh_tokens?token_hash=eq.', status: 200, body: [] },
     ]);

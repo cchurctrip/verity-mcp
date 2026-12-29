@@ -64,13 +64,17 @@ export class FakeDb {
     if (instead) return instead;
 
     const matches = [...url.searchParams]
-      .filter(([k]) => k !== 'select')
+      .filter(([k]) => !['select', 'order', 'limit'].includes(k))
       .map(([col, cond]) => (r: Row) =>
         cond === 'is.null' ? r[col] === null : String(r[col]) === cond.replace(/^eq\./, ''),
       );
     const hit = this.rows(table).filter((r) => matches.every((m) => m(r)));
 
-    if (method === 'GET') return json(200, hit);
+    if (method === 'GET') {
+      const by = url.searchParams.get('order')?.replace(/\.asc$/, '');
+      if (by) hit.sort((a, b) => Date.parse(String(a[by])) - Date.parse(String(b[by])));
+      return json(200, hit.slice(0, Number(url.searchParams.get('limit') ?? hit.length)));
+    }
     if (method === 'PATCH') {
       hit.forEach((r) => Object.assign(r, body));
       return json(200, hit);

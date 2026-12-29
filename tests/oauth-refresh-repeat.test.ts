@@ -300,7 +300,7 @@ describe('the first try failed half way', () => {
         return new Response('{"message":"SECRET DB TEXT"}', { status: 500 });
       };
       const first = await refresh(FIRST);
-      expect(first).toMatchObject({ status: 500, reason: 'db_error' });
+      expect(first).toMatchObject({ status: 503, reason: 'db_error' });
       expect(JSON.stringify(first.body)).not.toContain('SECRET DB TEXT');
       expect(liveRefresh()).toBe(0);
       const second = await refresh(FIRST);
@@ -313,7 +313,7 @@ describe('the first try failed half way', () => {
   it('retries are limited too, while the next token cannot be stored', async () => {
     w.db.intercept = (c) =>
       c.method === 'POST' && c.table === 'mcp_oauth_refresh_tokens' ? new Response('{}', { status: 500 }) : undefined;
-    for (let i = 0; i <= 20; i++) expect((await refresh(FIRST)).status).toBe(500);
+    for (let i = 0; i <= 20; i++) expect((await refresh(FIRST)).status).toBe(503);
     expect((await refresh(FIRST)).status).toBe(429);
     expect(w.db.rows('mcp_oauth_tokens')).toHaveLength(21);
   });
@@ -376,7 +376,7 @@ describe('a stolen refresh token', () => {
       c.method === 'POST' && c.table === 'mcp_oauth_refresh_tokens'
         ? new Response('{"code":"23503"}', { status: 409 })
         : undefined;
-    expect(await refresh(FIRST)).toMatchObject({ status: 500, reason: 'db_error' });
+    expect(await refresh(FIRST)).toMatchObject({ status: 503, reason: 'db_error' });
   });
 });
 
@@ -515,7 +515,7 @@ describe('tokens from the older version keep working', () => {
     const r = await refresh(FIRST);
     expect(r).toMatchObject(DOWN);
     // A client that waited out the 60 seconds would end its own connection.
-    expect(r.headers).not.toHaveProperty('Retry-After');
+    expect(Number(r.headers['Retry-After'])).toBeLessThan(30);
     w.db.intercept = null;
     expect((await refresh(FIRST)).status).toBe(200);
   });

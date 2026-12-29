@@ -63,7 +63,7 @@ const REFRESH = { grant_type: 'refresh_token', refresh_token: SECRETS.refresh, c
 const ROW = {
   client_id: 'claude_desktop', user_id: 'u', scope: 'mcp:invoke', installation_id: 'i', expires_at: LATER,
   redirect_uri: CALLBACK, code_challenge: 'x', code_challenge_method: 'S256', resource_uri: CANONICAL_RESOURCE_URI,
-  used_at: null, aud_uri: CANONICAL_RESOURCE_URI, revoked_at: null, last_used_at: null, created_at: PAST,
+  used_at: null, aud_uri: CANONICAL_RESOURCE_URI, revoked_at: null, last_used_at: null, created_at: new Date().toISOString(),
 };
 
 it('shows each step of a sign-in, and none of its secrets', async () => {
@@ -128,6 +128,12 @@ it.each<[string, Record<string, string>, (method: string) => Response | null]>([
   expect(oauthLines()).toMatchObject([{ result: 'refused', reason }]);
 });
 
+it('a connection past its last day is named', async () => {
+  answer = () => new Response(JSON.stringify([{ ...ROW, created_at: PAST }]));
+  expect((await token(REFRESH)).status).toBe(400);
+  expect(oauthLines()).toMatchObject([{ result: 'refused', reason: 'connection_too_old', status: 400 }]);
+});
+
 it('a code that is sent too often is named', async () => {
   for (let i = 0; i < 10; i++) await token(CODE);
   expect((await token(CODE)).status).toBe(429);
@@ -154,7 +160,7 @@ it.each([['code', CODE], ['refresh', REFRESH]])('%s: no text of the database in 
   const down = (): Response => { throw new Error(DB_TEXT); };
   // The read fails; the read works and the next write fails.
   for (const [readWorks, fail, status, reason] of [
-    [false, broken, 500, 'db_error'], [false, down, 503, 'db_unreachable'], [true, broken, 500, 'db_error'],
+    [false, broken, 503, 'db_error'], [false, down, 503, 'db_unreachable'], [true, broken, 503, 'db_error'],
   ] as const) {
     answer = (method) => (method === 'GET' && readWorks ? new Response(JSON.stringify([row])) : fail());
     const res = await token(fields);

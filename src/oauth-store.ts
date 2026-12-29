@@ -202,6 +202,21 @@ export async function claimRefreshTokenForRotation(
   );
 }
 
+/**
+ * The first refresh token of one connection, so the time of its sign-in.
+ * Rotation keeps every row. A clean-up job must keep this one.
+ */
+export async function findOldestRefreshToken(
+  db: SupabaseClient,
+  installationId: string,
+): Promise<SupabaseResult<Pick<OauthRefreshTokenRow, 'created_at'>>> {
+  return db.select<Pick<OauthRefreshTokenRow, 'created_at'>>(
+    'mcp_oauth_refresh_tokens',
+    `installation_id=eq.${encodeURIComponent(installationId)}&order=created_at.asc&limit=1`,
+    'created_at',
+  );
+}
+
 /** Refresh tokens of one connection that still work. */
 export async function findLiveRefreshTokens(
   db: SupabaseClient,
