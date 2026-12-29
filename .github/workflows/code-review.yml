@@ -16,11 +16,11 @@ concurrency:
 jobs:
   codex-review:
     name: Codex Code Review (gpt-5.5)
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2-ubuntu-2404
     if: ${{ !github.event.pull_request.draft }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
