@@ -47,6 +47,7 @@ export const OAUTH_REASONS = [
   'repeat_rate_limited',
   'repeat_next_used',
   'connection_revoked',
+  'connection_too_old',
   'db_unreachable',
   'db_error',
 ] as const;

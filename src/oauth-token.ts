@@ -18,7 +18,7 @@
 //   { error: "<code>", error_description?: "<human>" }
 //   With HTTP 400 for invalid_request / invalid_grant / invalid_client /
 //   invalid_target / unsupported_grant_type, and HTTP 429 for rate limit,
-//   HTTP 503 for kill switch / oauth_misconfigured.
+//   HTTP 503 for kill switch / oauth_misconfigured / any database fault.
 //
 // PKCE (RFC 7636): only S256 is supported. plain is explicitly NOT supported
 // (downgrade attack class). Mismatch returns invalid_grant.
@@ -55,6 +55,7 @@ import {
   claimRefreshTokenForRotation,
   findCodeByHash,
   findLiveRefreshTokens,
+  findOldestRefreshToken,
   findRefreshTokenByHash,
   insertAccessToken,
   insertRefreshToken,
@@ -78,6 +79,14 @@ export interface OauthTokenEnv extends SupabaseEnv {
 
 /** How long after a rotation the same refresh token may be sent again. */
 export const REFRESH_REPEAT_WINDOW_MS = 60_000;
+
+/**
+ * How long a connection may live, counted from the sign-in, however often it
+ * is refreshed. Then the person signs in again. Without it, a thief whom
+ * nobody notices could go on without end. The number is the owner's decision.
+ */
+export const CONNECTION_MAX_AGE_DAYS = 365;
+const CONNECTION_MAX_AGE_MS = CONNECTION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
 type Db = NonNullable<ReturnType<typeof buildSupabaseClient>>;
 
@@ -361,13 +370,14 @@ async function handleAuthorizationCodeGrant(
   // server check at src/upstream.ts compares the stored aud_uri to the
   // constant via canonical-form equivalence (now the strings always match
   // byte-for-byte too).
-  return mintTokenPair(db, {
+  const grant = {
     clientId: row.client_id,
     userId: row.user_id,
     scope: row.scope,
     audUri: CANONICAL_RESOURCE_URI,
     installationId: row.installation_id,
-  });
+  };
+  return mintTokenPair(db, grant, Date.now() + CONNECTION_MAX_AGE_MS);
 }
 
 /**
@@ -452,6 +462,19 @@ async function handleRefreshTokenGrant(
   );
   if (row.revoked_at !== null) return answerRepeat(db, row, next);
 
+  // After the reuse checks, so that a second use still ends the connection.
+  // Before the claim, so that a fault here changes nothing.
+  const endsAtMs = await connectionEnd(db, row);
+  if (typeof endsAtMs !== 'number') return endsAtMs;
+  if (endsAtMs <= Date.now()) {
+    return errorResponse(
+      'invalid_grant',
+      'this connection is too old; connect again to continue',
+      400,
+      'connection_too_old',
+    );
+  }
+
   // Claim the token with one UPDATE that only matches an unused row. Of two
   // requests at the same moment exactly one gets a row back. The row stays,
   // so that a later second use is recognized.
@@ -473,7 +496,7 @@ async function handleRefreshTokenGrant(
     return answerRepeat(db, now, next);
   }
 
-  return mintTokenPair(db, grantOf(row), next);
+  return mintTokenPair(db, grantOf(row), endsAtMs, next);
 }
 
 /**
@@ -520,7 +543,19 @@ async function answerRepeat(
       : refuseReuse(db, row);
   }
   if (noteRepeatForRefreshToken(row.token_hash)) return tooManyRepeats();
-  return mintTokenPair(db, grantOf(row), next, 'repeat_answered');
+  const endsAtMs = await connectionEnd(db, row);
+  if (typeof endsAtMs !== 'number') return endsAtMs;
+  return mintTokenPair(db, grantOf(row), endsAtMs, next, 'repeat_answered');
+}
+
+/** When this connection ends for good, in ms, or the fault that hid it. */
+async function connectionEnd(db: Db, row: OauthRefreshTokenRow): Promise<number | OauthTokenResponse> {
+  const oldest = await findOldestRefreshToken(db, row.installation_id);
+  if (oldest.kind !== 'ok') return storageFault(oldest);
+  const signedInMs = Date.parse((oldest.rows[0] ?? row).created_at);
+  // Every row has a date. Without one the answer is broken, not the connection.
+  if (Number.isNaN(signedInMs)) return storageFault({ kind: 'network_error' });
+  return signedInMs + CONNECTION_MAX_AGE_MS;
 }
 
 /** Rotated by this version, with a derived next token, a moment ago. */
@@ -630,12 +665,14 @@ async function mintAccessToken(db: Db, grant: Grant): Promise<string | OauthToke
 
 /**
  * Stores and returns a new access token and refresh token of one connection.
+ * The refresh token never outlives `endsAtMs`, the last day of the connection.
  * `derived` is the refresh token to store; null means a random one (first
  * sign-in, or no secret).
  */
 async function mintTokenPair(
   db: Db,
   grant: Grant,
+  endsAtMs: number,
   derived: string | null = null,
   reason: OauthReason = 'ok',
 ): Promise<OauthTokenResponse> {
@@ -651,7 +688,9 @@ async function mintTokenPair(
     scope: grant.scope,
     aud_uri: grant.audUri,
     installation_id: grant.installationId,
-    expires_at: new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString(),
+    expires_at: new Date(
+      Math.min(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000, endsAtMs),
+    ).toISOString(),
   });
   if (inserted.kind !== 'ok') {
     // The access row may already exist; it is never returned, and the admin revoke's second pass removes it.
@@ -713,19 +752,22 @@ function isExpired(expiresAt: string): boolean {
 /**
  * A database fault. The reply and the log carry no text from the database.
  *
- * No usable answer is `temporarily_unavailable`: the official client library
- * then keeps its tokens and tries again later. For `server_error` it starts a
- * new sign-in. No `Retry-After`, as in tooManyRepeats().
+ * Always `temporarily_unavailable`, also for a 4xx of the database, because the
+ * client can do nothing about it: the official client library then keeps its
+ * tokens and tries again later. For `server_error` it starts a new sign-in.
+ *
+ * `Retry-After` is short on purpose. If the first try was half done, only a
+ * repeat within REFRESH_REPEAT_WINDOW_MS saves the connection.
  */
 function storageFault(
   result: { kind: 'http_error'; status: number } | { kind: 'network_error' },
 ): OauthTokenResponse {
-  const unreachable = result.kind === 'network_error';
   return errorResponse(
-    unreachable ? 'temporarily_unavailable' : 'server_error',
+    'temporarily_unavailable',
     'Sign-in storage is not available right now. Try again.',
-    unreachable ? 503 : 500,
-    unreachable ? 'db_unreachable' : 'db_error',
+    503,
+    result.kind === 'network_error' ? 'db_unreachable' : 'db_error',
+    { 'Retry-After': '5' },
   );
 }
 
@@ -748,8 +790,8 @@ function errorResponse(
  * VRT-968: since migration 181 in the parent repo, a token insert for an installation an admin revoked is refused in the
  * database with SQLSTATE VR962, which PostgREST answers as HTTP 400 with `{"code":"VR962",...}` (measured against a real
  * PostgREST, 2026-09-29; an unfenced insert on the same table answers 201). That is a revoked grant, not a server fault, so
- * the client gets `invalid_grant` and re-authorises on the first answer instead of retrying a 500.
- * Matched on the SQLSTATE in the body, never on the status alone: other 400s (a bad column, a CHECK) stay server_error.
+ * the client gets `invalid_grant` and re-authorises on the first answer instead of retrying a fault.
+ * Matched on the SQLSTATE in the body, never on the status alone: other 400s (a bad column, a CHECK) are database faults, 503.
  */
 export function isFencedInstallation(result: { kind: string; status?: unknown; body?: unknown }): boolean {
   if (result.kind !== 'http_error' || result.status !== 400 || typeof result.body !== 'string') return false;

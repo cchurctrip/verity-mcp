@@ -244,6 +244,10 @@ curl -s https://mcp.verityskills.com/.well-known/oauth-protected-resource/mcp   
 
 In the first days, look for two reasons in the log: `repeat_next_used` (a late request; the connection stays) and `refresh_reused` (the connection ended). A few of the first are normal. The first followed by the second more than a minute later, with the same `connection`, can be a stolen token. `connection` is a short hash; it stands for one connection and is not its id.
 
+### Total age of a connection
+
+No new secret, setting or migration. A connection ends 365 days after its sign-in; then the person signs in again. The log says `connection_too_old`, or `refresh_expired` for a token that ran out on that day. Before May 2027 there must be no `connection_too_old`.
+
 ### The way back
 
 ```bash
