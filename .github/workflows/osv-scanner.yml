@@ -26,8 +26,7 @@ permissions:
 jobs:
   osv-scan:
     name: OSV scan
-    # CI runner cost policy exception (unverified): no workflow here has used Ubicloud yet, and a job never starts if the repository is not connected to it. Refs #68
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2-ubuntu-2404
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: OSV-Scanner

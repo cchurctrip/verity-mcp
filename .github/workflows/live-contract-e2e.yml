@@ -32,8 +32,7 @@ permissions:
 jobs:
   live-contract:
     name: Live contract e2e (skips without secret)
-    # CI runner cost policy exception (unverified): no workflow here has used Ubicloud yet, and a job never starts if the repository is not connected to it. Refs #68
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Checkout
