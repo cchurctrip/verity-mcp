@@ -79,7 +79,7 @@ Any MCP-compliant agent runtime works. The endpoint is `https://mcp.verityskills
 | Skill | Auth | Capability |
 |---|---|---|
 | `coordination-heat` | Required | Score a topic, ticker, or narrative for coordinated activity. |
-| `verity-score` | Required | Composite integrity score for a market subject. |
+| `verity-score` | Required | Composite manipulation-risk score for a ticker (0-100, higher means more risk). |
 | `morning-brief` | Required | Daily briefing of overnight signals across a watchlist. |
 | `verity-scan` | Required | Real-time scan of a topic, ticker, or claim. |
 | `cross-check-alert` | Required | Cross-reference a claim against monitored sources. |

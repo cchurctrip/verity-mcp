@@ -26,7 +26,7 @@
     },
     {
       "name": "verity-score",
-      "description": "Composite integrity signal for a market subject.",
+      "description": "Composite manipulation-risk score for a ticker, refreshed daily. Higher means more risk.",
       "requires_auth": true
     },
     {

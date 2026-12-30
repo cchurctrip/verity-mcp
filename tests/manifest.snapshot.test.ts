@@ -78,6 +78,27 @@ describe('Brand Rule #2: src/tools/*.ts descriptions stay free of implementation
   });
 });
 
+// The score is a RISK score: higher is worse. "Integrity score" says the
+// opposite, and a caller that reads it that way treats a high score as safe.
+describe('verity-score is described as a risk score', () => {
+  const tool = TOOLS.find((t) => t.name === 'verity-score')!;
+  const entry = manifest.tools.find((t) => t.name === 'verity-score')!;
+
+  it.each([
+    ['tools/list', tool.description],
+    ['manifest.json', entry.description],
+  ])('%s says manipulation risk and which way the score points', (_surface, text) => {
+    expect(text).toContain('manipulation-risk score');
+    expect(text).toContain('Higher means more risk.');
+    expect(text).not.toMatch(/integrity/i);
+  });
+
+  it('subject offers a ticker or a company name, not a topic', () => {
+    const { subject } = (tool.inputSchema as { properties: { subject: { description: string } } }).properties;
+    expect(subject.description).toBe('Ticker symbol or company name to score. Examples: NVDA, GameStop.');
+  });
+});
+
 describe('Marketplace schema invariants (manifest <-> TOOLS parity)', () => {
   it('manifest.tools and TOOLS have the same 7 names in the same order', () => {
     const manifestNames = manifest.tools.map((t) => t.name);
