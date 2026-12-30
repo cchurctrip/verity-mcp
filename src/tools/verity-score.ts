@@ -3,14 +3,14 @@ import type { Tool } from './index';
 export const verityScore = {
   name: 'verity-score',
   description:
-    'Composite integrity score for a market subject. Returns a 0 to 100 score with contributing factor weights so an analyst can decide whether a thesis is grounded before committing capital.',
+    "Composite manipulation-risk score (0-100) plus a trade verdict (TRADE, CAUTION, DON'T TRADE, or NO READ when there is no usable read) for a single ticker. Higher means more risk. Refreshed daily; asof is the time of the score.",
   inputSchema: {
     type: 'object',
     properties: {
       subject: {
         type: 'string',
         description:
-          'Ticker symbol or topic phrase to score. Examples: NVDA, "Bitcoin ETF flows", "Tesla robotaxi launch".',
+          'Ticker symbol or company name to score. Examples: NVDA, GameStop.',
       },
     },
     required: ['subject'],
